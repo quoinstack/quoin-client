@@ -1,0 +1,365 @@
+"""Timeouts, base-URL normalization, bounded httpx transports and repr redaction."""
+
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+import pytest
+
+from quoin_client.errors import ConfigurationError, ResponseTooLargeError
+from quoin_client.transport import (
+    DEFAULT_MAX_RESPONSE_BYTES,
+    MAX_RESPONSE_BYTES,
+    MAX_TIMEOUT_SECONDS,
+    HttpxAsyncTransport,
+    HttpxSyncTransport,
+    PreparedRequest,
+    RawResponse,
+    Timeout,
+    normalize_base_url,
+)
+
+
+def test_timeout_defaults_are_bounded() -> None:
+    timeout = Timeout()
+    assert timeout.connect > 0
+    assert timeout.read > 0
+    assert timeout.write > 0
+    assert timeout.pool > 0
+    assert timeout.as_httpx().read == timeout.read
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), True, "5"])
+def test_timeout_rejects_invalid_values(value: object) -> None:
+    with pytest.raises(ConfigurationError):
+        Timeout(read=value)  # type: ignore[arg-type]
+
+
+def test_timeout_rejects_values_over_the_ceiling() -> None:
+    with pytest.raises(ConfigurationError):
+        Timeout(read=MAX_TIMEOUT_SECONDS + 0.1)
+
+
+def test_timeout_accepts_the_ceiling() -> None:
+    assert Timeout(read=MAX_TIMEOUT_SECONDS).read == MAX_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://api.example", "https://api.example/api/v1"),
+        ("https://api.example/", "https://api.example/api/v1"),
+        ("https://api.example/api/v1", "https://api.example/api/v1"),
+        ("https://api.example/api/v1/", "https://api.example/api/v1"),
+        ("https://api.example/prefix", "https://api.example/prefix/api/v1"),
+        ("https://api.example/prefix/api/v1", "https://api.example/prefix/api/v1"),
+        ("https://api.example/api-gateway", "https://api.example/api-gateway/api/v1"),
+        ("https://api.example/apis", "https://api.example/apis/api/v1"),
+        (
+            "https://api.example/api-gateway/api/v1",
+            "https://api.example/api-gateway/api/v1",
+        ),
+    ],
+)
+def test_normalize_base_url_appends_the_api_prefix(url: str, expected: str) -> None:
+    assert normalize_base_url(url) == expected
+
+
+def test_normalize_base_url_custom_prefix_shapes() -> None:
+    assert normalize_base_url("https://api.example", api_prefix="/api/v2") == (
+        "https://api.example/api/v2"
+    )
+    assert normalize_base_url("https://api.example/v1", api_prefix="/v1") == (
+        "https://api.example/v1"
+    )
+    assert normalize_base_url("https://api.example/base", api_prefix="/v1") == (
+        "https://api.example/base/v1"
+    )
+    assert normalize_base_url("https://api.example", api_prefix="/v1") == ("https://api.example/v1")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "   ",
+        "api.example",
+        "ftp://api.example",
+        "https://user:pass@api.example",
+        "https://api.example?x=1",
+        "https://api.example#fragment",
+        "https://api.example/api",
+        "https://api.example/api/v2",
+        "https://api.example/api/v1x",
+        "https://api.example/api/v1/policies",
+        "  https://api.example  ",
+        "https://api.example:99999",
+    ],
+)
+def test_normalize_base_url_rejects_ambiguous_or_wrong_targets(url: str) -> None:
+    with pytest.raises(ConfigurationError):
+        normalize_base_url(url)
+
+
+@pytest.mark.parametrize("prefix", ["", "/", "api/v1", "api/v1/"])
+def test_normalize_base_url_rejects_invalid_api_prefix(prefix: str) -> None:
+    with pytest.raises(ConfigurationError):
+        normalize_base_url("https://api.example", api_prefix=prefix)
+
+
+def test_normalize_base_url_checks_hostname_and_plain_http() -> None:
+    with pytest.raises(ConfigurationError):
+        normalize_base_url("https:///api/v1")
+    with pytest.raises(ConfigurationError):
+        normalize_base_url("http://127.0.0.1:8000")
+    assert (
+        normalize_base_url("http://127.0.0.1:8000", allow_insecure_http=True)
+        == "http://127.0.0.1:8000/api/v1"
+    )
+
+
+def _prepared(headers: dict[str, str] | None = None) -> PreparedRequest:
+    return PreparedRequest(
+        method="GET",
+        url="https://api.example/api/v1/items",
+        headers=headers or {"Accept": "application/json"},
+        content=None,
+        timeout=Timeout(),
+    )
+
+
+def test_prepared_request_repr_redacts_credentials() -> None:
+    request = _prepared(
+        {
+            "Authorization": "Bearer secret-token",
+            "Cookie": "session=secret",
+            "Accept": "application/json",
+        }
+    )
+    rendered = repr(request)
+    assert "secret-token" not in rendered
+    assert "session=secret" not in rendered
+    assert "Bearer" not in rendered
+    assert "REDACTED" in rendered
+    assert "application/json" in rendered
+    assert request.redacted_headers()["Authorization"] == "[REDACTED]"
+
+
+def test_prepared_request_repr_reports_content_size() -> None:
+    request = PreparedRequest(
+        method="POST",
+        url="https://api.example/api/v1/items",
+        headers={},
+        content=b"abc",
+        timeout=Timeout(),
+    )
+    assert "content=<3 bytes>" in repr(request)
+
+
+def test_raw_response_repr_redacts_credentials() -> None:
+    response = RawResponse(
+        status_code=200,
+        headers={"set-cookie": "session=secret", "content-type": "application/json"},
+        content=b"{}",
+        request_id="req-1",
+    )
+    rendered = repr(response)
+    assert "session=secret" not in rendered
+    assert "REDACTED" in rendered
+    assert "req-1" in rendered
+    assert "content=<2 bytes>" in rendered
+
+
+def test_httpx_sync_transport_sends_and_bounds() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            headers={"x-request-id": "req-1"},
+            content=b'{"ok":true}',
+        )
+
+    transport = HttpxSyncTransport(httpx_transport=httpx.MockTransport(handler))
+    try:
+        response = transport.send(_prepared({"X-Request-ID": "req-1"}))
+    finally:
+        transport.close()
+    assert response.status_code == 200
+    assert response.request_id == "req-1"
+    assert response.content == b'{"ok":true}'
+    assert seen[0].headers["x-request-id"] == "req-1"
+    assert seen[0].extensions["timeout"]["read"] == 30.0
+
+
+async def test_httpx_async_transport_sends_and_bounds() -> None:
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, headers={"x-request-id": "req-2"}, content=b"{}")
+
+    transport = HttpxAsyncTransport(httpx_async_transport=httpx.MockTransport(handler))
+    try:
+        response = await transport.send(_prepared({"X-Request-ID": "req-2"}))
+    finally:
+        await transport.aclose()
+    assert response.status_code == 200
+    assert response.request_id == "req-2"
+    assert response.content == b"{}"
+    assert seen[0].headers["x-request-id"] == "req-2"
+
+
+def test_httpx_sync_transport_does_not_follow_redirects() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(302, headers={"location": "https://evil.example/"})
+
+    transport = HttpxSyncTransport(httpx_transport=httpx.MockTransport(handler))
+    try:
+        response = transport.send(_prepared())
+    finally:
+        transport.close()
+    assert response.status_code == 302
+    assert calls == 1
+
+
+async def test_httpx_async_transport_does_not_follow_redirects() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(302, headers={"location": "https://evil.example/"})
+
+    transport = HttpxAsyncTransport(httpx_async_transport=httpx.MockTransport(handler))
+    try:
+        response = await transport.send(_prepared())
+    finally:
+        await transport.aclose()
+    assert response.status_code == 302
+    assert calls == 1
+
+
+def test_httpx_constructors_force_tls_verification_and_no_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sync_kwargs: dict[str, object] = {}
+    async_kwargs: dict[str, object] = {}
+    real_client = httpx.Client
+    real_async_client = httpx.AsyncClient
+
+    def fake_client(**kwargs: object) -> httpx.Client:
+        sync_kwargs.update(kwargs)
+        return real_client(**kwargs)  # type: ignore[arg-type]
+
+    def fake_async_client(**kwargs: object) -> httpx.AsyncClient:
+        async_kwargs.update(kwargs)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+    sync_transport = HttpxSyncTransport()
+    async_transport = HttpxAsyncTransport()
+    sync_transport.close()
+    assert sync_kwargs["verify"] is True
+    assert sync_kwargs["follow_redirects"] is False
+    assert async_kwargs["verify"] is True
+    assert async_kwargs["follow_redirects"] is False
+    asyncio.run(async_transport.aclose())
+
+
+def test_httpx_sync_transport_bounds_response_size() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"12345")
+
+    transport = HttpxSyncTransport(
+        max_response_bytes=4, httpx_transport=httpx.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(ResponseTooLargeError) as caught:
+            transport.send(_prepared())
+    finally:
+        transport.close()
+    assert caught.value.status == 200
+    assert caught.value.code == "response_too_large"
+
+
+async def test_httpx_async_transport_bounds_response_size() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"12345")
+
+    transport = HttpxAsyncTransport(
+        max_response_bytes=4, httpx_async_transport=httpx.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(ResponseTooLargeError):
+            await transport.send(_prepared())
+    finally:
+        await transport.aclose()
+
+
+def test_response_size_limit_boundary_and_validation() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"1234")
+
+    transport = HttpxSyncTransport(
+        max_response_bytes=4, httpx_transport=httpx.MockTransport(handler)
+    )
+    try:
+        assert transport.send(_prepared()).content == b"1234"
+    finally:
+        transport.close()
+    assert DEFAULT_MAX_RESPONSE_BYTES <= MAX_RESPONSE_BYTES
+    for value in (0, -1, True, "4", MAX_RESPONSE_BYTES + 1):
+        with pytest.raises(ConfigurationError):
+            HttpxSyncTransport(max_response_bytes=value)  # type: ignore[arg-type]
+        with pytest.raises(ConfigurationError):
+            HttpxAsyncTransport(max_response_bytes=value)  # type: ignore[arg-type]
+
+
+def test_httpx_sync_transport_never_replays_cookies() -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        if len(seen) == 1:
+            return httpx.Response(200, headers={"set-cookie": "session=secret; Path=/"})
+        return httpx.Response(200)
+
+    transport = HttpxSyncTransport(httpx_transport=httpx.MockTransport(handler))
+    transport._client.cookies.set("preloaded", "secret")
+    try:
+        transport.send(_prepared())
+        assert dict(transport._client.cookies) == {}
+        transport.send(_prepared())
+        assert dict(transport._client.cookies) == {}
+    finally:
+        transport.close()
+    assert seen == [None, None]
+
+
+async def test_httpx_async_transport_never_replays_cookies() -> None:
+    seen: list[str | None] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        if len(seen) == 1:
+            return httpx.Response(200, headers={"set-cookie": "session=secret; Path=/"})
+        return httpx.Response(200)
+
+    transport = HttpxAsyncTransport(httpx_async_transport=httpx.MockTransport(handler))
+    transport._client.cookies.set("preloaded", "secret")
+    try:
+        await transport.send(_prepared())
+        assert dict(transport._client.cookies) == {}
+        await transport.send(_prepared())
+        assert dict(transport._client.cookies) == {}
+    finally:
+        await transport.aclose()
+    assert seen == [None, None]
