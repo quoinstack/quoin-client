@@ -233,13 +233,18 @@ class _ExecutorCore:
         self._registry = registry
         self._base_url = base_url
         self._chain = chain if chain is not None else PluginChain(())
+        redactor = Redactor(redact_secrets)
+        for plugin in self._chain.plugins:
+            plugin_redactor = getattr(plugin, "redactor", None)
+            if isinstance(plugin_redactor, Redactor):
+                redactor = redactor.merged_with(plugin_redactor)
+        self._redactor = redactor
         self._retry = retry if retry is not None else RetryPolicy()
         self._retry_overrides = dict(retry_overrides or {})
         self._timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
         self._clock = clock
         self._breaker = breaker
         self._mapper = error_mapper if error_mapper is not None else DEFAULT_ERROR_MAPPER
-        self._redactor = Redactor(redact_secrets)
         self._validate_query = validate_query
         self._validate_body = validate_body
         self._rand = rand
@@ -393,12 +398,47 @@ class _ExecutorCore:
                 duration_ms=0.0,
             )
 
+    async def _setup_request_async(
+        self, ctx: RequestContext, operation: Operation
+    ) -> PreparedRequest:
+        try:
+            await self._chain.before_request_async(ctx)
+            return self._prepare(ctx, operation)
+        except ClientError as setup_error:
+            self._fail(ctx, setup_error, attempts=0, duration_ms=0.0)
+        except Exception as exc:
+            self._fail(
+                ctx,
+                self._mapper.family.plugin(f"request setup failed: {type(exc).__name__}: {exc}"),
+                attempts=0,
+                duration_ms=0.0,
+            )
+
     def _map_success(self, operation: Operation, response: RawResponse) -> tuple[ResultData, bool]:
         replayed = (
             operation.replay is ReplaySemantics.HEADER
             and (_header(response.headers, "idempotency-replayed") or "").lower() == "true"
         )
-        if operation.response_kind is ResponseKind.NO_CONTENT or response.status_code in (204, 205):
+        no_body_status = response.status_code in (204, 205)
+        if no_body_status:
+            if response.content:
+                raise self._mapper.protocol(
+                    f"{operation.id} returned {response.status_code} with a body.",
+                    status=response.status_code,
+                    request_id=response.request_id,
+                )
+            if (
+                operation.response_kind is not ResponseKind.NO_CONTENT
+                and operation.response_model is not None
+            ):
+                raise self._mapper.protocol(
+                    f"{operation.id} returned {response.status_code} with no body;"
+                    f" expected {_model_name(operation.response_model)}.",
+                    status=response.status_code,
+                    request_id=response.request_id,
+                )
+            return None, replayed
+        if operation.response_kind is ResponseKind.NO_CONTENT:
             if response.content:
                 raise self._mapper.protocol(
                     f"{operation.id} returned {response.status_code} with a body.",
@@ -536,7 +576,7 @@ class _ExecutorCore:
             request_id=error.request_id,
             attempts=attempts,
             duration_ms=duration_ms,
-            issues=list(ctx.plugin_issues),
+            issues=list(self._redacted_issues(ctx.plugin_issues)),
         )
         self._chain.on_error(error_ctx)
         if error_ctx.redacted_message is not None:
@@ -547,6 +587,8 @@ class _ExecutorCore:
             error.add_note(f"{name}: {self._redactor.redact(value)}")
         for issue in error_ctx.plugin_issues:
             error.add_note(f"plugin {issue.plugin_id}: {self._redactor.redact(issue.message)}")
+        # Final pass after every on_error hook so a redaction plugin also
+        # covers details/notes added by other plugins regardless of slot order.
         redact_error(error, self._redactor)
         raise error
 
@@ -568,9 +610,20 @@ class _ExecutorCore:
     ) -> RetryDecision:
         if not isinstance(error, TransportError):
             return RetryDecision(False, reason=f"{type(error).__name__} is not retryable")
+        if not error.retryable:
+            return RetryDecision(False, reason="transport error is not retryable")
         return self._retry_decision(
             operation, attempts=attempts, elapsed=elapsed, transport_error=True
         )
+
+    def _redact_issue(self, issue: PluginIssue) -> PluginIssue:
+        message = self._redactor.redact(issue.message)
+        if message == issue.message:
+            return issue
+        return PluginIssue(plugin_id=issue.plugin_id, message=message)
+
+    def _redacted_issues(self, issues: Iterable[PluginIssue]) -> tuple[PluginIssue, ...]:
+        return tuple(self._redact_issue(issue) for issue in issues)
 
 
 class SyncExecutor(_ExecutorCore):
@@ -745,7 +798,7 @@ class SyncExecutor(_ExecutorCore):
             attempts=attempts,
             duration_ms=elapsed * 1000,
             data=data,
-            issues=list(ctx.plugin_issues),
+            issues=list(self._redacted_issues(ctx.plugin_issues)),
             _defer_success=True,
         )
         self._chain.after_response(response_ctx)
@@ -758,7 +811,7 @@ class SyncExecutor(_ExecutorCore):
             request_id=request_id,
             attempts=attempts,
             replayed=replayed,
-            plugin_issues=response_ctx.plugin_issues,
+            plugin_issues=self._redacted_issues(response_ctx.plugin_issues),
         )
 
 
@@ -823,7 +876,7 @@ class AsyncExecutor(_ExecutorCore):
             idempotency_key=idempotency_key,
             request_id=request_id,
         )
-        prepared = self._setup_request(ctx, operation)
+        prepared = await self._setup_request_async(ctx, operation)
         probe = False
         if self._breaker is not None:
             try:
@@ -934,7 +987,7 @@ class AsyncExecutor(_ExecutorCore):
             attempts=attempts,
             duration_ms=elapsed * 1000,
             data=data,
-            issues=list(ctx.plugin_issues),
+            issues=list(self._redacted_issues(ctx.plugin_issues)),
             _defer_success=True,
         )
         self._chain.after_response(response_ctx)
@@ -947,5 +1000,5 @@ class AsyncExecutor(_ExecutorCore):
             request_id=request_id,
             attempts=attempts,
             replayed=replayed,
-            plugin_issues=response_ctx.plugin_issues,
+            plugin_issues=self._redacted_issues(response_ctx.plugin_issues),
         )

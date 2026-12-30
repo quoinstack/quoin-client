@@ -755,29 +755,54 @@ def error_from_response(
     )
 
 
+def _redact_field_error(entry: FieldError, redactor: Redactor) -> FieldError:
+    return replace(
+        entry,
+        field=redactor.redact(entry.field),
+        code=redactor.redact(entry.code),
+        detail=redactor.redact(entry.detail),
+    )
+
+
+def _redact_problem(problem: Problem, redactor: Redactor) -> Problem:
+    return replace(
+        problem,
+        code=redactor.redact(problem.code) if problem.code is not None else None,
+        detail=redactor.redact(problem.detail),
+        title=redactor.redact(problem.title),
+        type=redactor.redact(problem.type),
+        instance=redactor.redact(problem.instance) if problem.instance is not None else None,
+        request_id=(
+            redactor.redact(problem.request_id) if problem.request_id is not None else None
+        ),
+        errors=tuple(_redact_field_error(entry, redactor) for entry in problem.errors),
+        blockers=tuple(redactor.redact(item) for item in problem.blockers),
+        extensions=redactor.redact_data(problem.extensions),
+    )
+
+
 def redact_error(error: ClientError, redactor: Redactor) -> ClientError:
     """Scrub secrets from every text field of ``error`` in place."""
     redacted_message = redactor.redact(error.message)
     if redacted_message != error.message:
         error.message = redacted_message
         error.args = (redacted_message,)
+    error.code = redactor.redact(error.code)
     if error.title is not None:
         error.title = redactor.redact(error.title)
-    error.errors = tuple(
-        replace(entry, detail=redactor.redact(entry.detail)) for entry in error.errors
-    )
+    if error.type is not None:
+        error.type = redactor.redact(error.type)
+    if error.instance is not None:
+        error.instance = redactor.redact(error.instance)
+    if error.request_id is not None:
+        error.request_id = redactor.redact(error.request_id)
+    error.errors = tuple(_redact_field_error(entry, redactor) for entry in error.errors)
+    error.blockers = tuple(redactor.redact(item) for item in error.blockers)
+    plugin_id = getattr(error, "plugin_id", None)
+    if isinstance(plugin_id, str):
+        error.plugin_id = redactor.redact(plugin_id)  # type: ignore[attr-defined]
     if error.problem is not None:
-        problem = error.problem
-        error.problem = replace(
-            problem,
-            detail=redactor.redact(problem.detail),
-            title=redactor.redact(problem.title),
-            errors=tuple(
-                replace(entry, detail=redactor.redact(entry.detail)) for entry in problem.errors
-            ),
-            blockers=tuple(redactor.redact(item) for item in problem.blockers),
-            extensions=redactor.redact_data(problem.extensions),
-        )
+        error.problem = _redact_problem(error.problem, redactor)
     notes = getattr(error, "__notes__", None)
     if isinstance(notes, list):
         notes[:] = [redactor.redact(note) for note in notes]

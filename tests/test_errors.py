@@ -385,34 +385,57 @@ def test_hierarchy_defaults_and_metadata() -> None:
 def test_redact_error_scrubs_every_text_field_and_notes() -> None:
     secret = "super-secret-token-value"
     problem = Problem(
-        code="c",
+        code=f"code-{secret}",
         detail=f"detail {secret}",
         status=400,
         title=f"title {secret}",
-        request_id="req",
-        errors=(FieldError("f", "bad", f"field {secret}"),),
+        type=f"type-{secret}",
+        instance=f"/instance/{secret}",
+        request_id=f"problem-req-{secret}",
+        errors=(FieldError(f"field-{secret}", f"code-{secret}", f"field {secret}"),),
         blockers=(f"blocked {secret}",),
         extensions={"nested": [f"value {secret}"]},
     )
     error = ClientError(
         f"message {secret}",
+        code=f"error-code-{secret}",
         problem=problem,
         title=f"title {secret}",
-        errors=(FieldError("f", "bad", f"field {secret}"),),
+        type=f"error-type-{secret}",
+        instance=f"/instance/{secret}",
+        request_id=f"req-{secret}",
+        errors=(FieldError(f"field-{secret}", f"fieldcode-{secret}", f"field {secret}"),),
+        blockers=(f"error-blocked {secret}",),
     )
     error.add_note(f"note {secret}")
     redacted = redact_error(error, Redactor([secret]))
     assert redacted is error
-    assert secret not in error.message
-    assert secret not in error.args[0]
-    assert error.title is not None and secret not in error.title
-    assert secret not in error.errors[0].detail
-    assert error.problem is not None
-    assert secret not in error.problem.detail
-    assert secret not in error.problem.title
-    assert secret not in error.problem.errors[0].detail
-    assert secret not in error.problem.blockers[0]
-    assert secret not in error.problem.extensions["nested"][0]
+    for value in (
+        error.message,
+        error.args[0],
+        error.code,
+        error.title,
+        error.type,
+        error.instance,
+        error.request_id,
+        error.errors[0].field,
+        error.errors[0].code,
+        error.errors[0].detail,
+        error.blockers[0],
+        error.problem.code,
+        error.problem.detail,
+        error.problem.title,
+        error.problem.type,
+        error.problem.instance,
+        error.problem.request_id,
+        error.problem.errors[0].field,
+        error.problem.errors[0].code,
+        error.problem.errors[0].detail,
+        error.problem.blockers[0],
+        error.problem.extensions["nested"][0],
+    ):
+        assert value is not None
+        assert secret not in value
     notes = getattr(error, "__notes__", [])
     assert notes and all(secret not in note for note in notes)
     assert "detail secret" not in str(error)

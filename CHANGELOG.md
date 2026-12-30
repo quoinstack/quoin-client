@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Httpx transports now construct clients with `trust_env=False`, so proxy and
+  TLS environment variables cannot alter requests; `api_prefix` validation
+  rejects queries, fragments, whitespace/control characters, `//` prefixes and
+  dot segments.
+- `UrlGuardPlugin` rejects unicast/multicast/link-local/private/reserved/
+  loopback/unspecified addresses explicitly (including IPv4-mapped IPv6),
+  caches resolved hostnames for `cache_ttl` seconds, and supports async
+  request validation with an optional `async_resolver` or `asyncio.to_thread`
+  offload from async executors.
+- Executor failure finalization merges `RedactionPlugin` secrets with
+  `redact_secrets`, redacts after every `on_error` hook, and scrubs recorded
+  best-effort plugin issues; `redact_error` covers all error/problem text
+  fields including blockers, code, type, instance and request id.
+- `204`/`205` responses are accepted only for `ResponseKind.NO_CONTENT` or
+  operations without a response model; a declared response model now raises
+  `ProtocolError`.
+- `retry_safe` on `POST`/`PATCH` is rejected by registry validation (policy
+  remains safe methods plus `retry_safe` `PUT`/`DELETE`); transport retries
+  honor `TransportError.retryable`.
+- Retry backoff computes the exponential ceiling with bounded arithmetic so
+  very large attempt numbers cannot overflow.
+- Operation registry normalizes valid string enum values and rejects malformed
+  enum values consistently for scope, response kind, idempotency, replay and
+  pagination.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

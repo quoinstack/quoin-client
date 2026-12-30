@@ -93,6 +93,7 @@ def test_normalize_base_url_custom_prefix_shapes() -> None:
         "https://api.example/api/v2",
         "https://api.example/api/v1x",
         "https://api.example/api/v1/policies",
+        "https://api.example/api/../api/v1",
         "  https://api.example  ",
         "https://api.example:99999",
     ],
@@ -102,7 +103,25 @@ def test_normalize_base_url_rejects_ambiguous_or_wrong_targets(url: str) -> None
         normalize_base_url(url)
 
 
-@pytest.mark.parametrize("prefix", ["", "/", "api/v1", "api/v1/"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "/",
+        "api/v1",
+        "api/v1/",
+        "//evil.example/api/v1",
+        "/api/v1?x=1",
+        "/api/v1#fragment",
+        "/api/v1 ",
+        "/api/v1\n",
+        "/api/v1\t",
+        "/api/v1\x7f",
+        "/api/v1\x85",
+        "/api/../v1",
+        "/api/./v1",
+    ],
+)
 def test_normalize_base_url_rejects_invalid_api_prefix(prefix: str) -> None:
     with pytest.raises(ConfigurationError):
         normalize_base_url("https://api.example", api_prefix=prefix)
@@ -269,9 +288,44 @@ def test_httpx_constructors_force_tls_verification_and_no_redirects(
     sync_transport.close()
     assert sync_kwargs["verify"] is True
     assert sync_kwargs["follow_redirects"] is False
+    assert sync_kwargs["trust_env"] is False
     assert async_kwargs["verify"] is True
     assert async_kwargs["follow_redirects"] is False
+    assert async_kwargs["trust_env"] is False
+    assert sync_transport._client._trust_env is False
+    assert async_transport._client._trust_env is False
     asyncio.run(async_transport.aclose())
+
+
+def test_env_proxy_and_ssl_triggers_do_not_alter_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("SSL_CERT_FILE", "/does/not/exist.pem")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/does/not/exist.pem")
+    called: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.host)
+        return httpx.Response(200, content=b"{}")
+
+    transport = HttpxSyncTransport(httpx_transport=httpx.MockTransport(handler))
+    try:
+        response = transport.send(
+            PreparedRequest(
+                method="GET",
+                url="https://api.example/api/v1/items",
+                headers={},
+                content=None,
+                timeout=Timeout(),
+            )
+        )
+    finally:
+        transport.close()
+    assert response.status_code == 200
+    assert called == ["api.example"]
 
 
 def test_httpx_sync_transport_bounds_response_size() -> None:
@@ -342,6 +396,28 @@ def test_httpx_sync_transport_never_replays_cookies() -> None:
     finally:
         transport.close()
     assert seen == [None, None]
+
+
+async def test_env_proxy_does_not_alter_async_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("SSL_CERT_FILE", "/does/not/exist.pem")
+    called: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.host)
+        return httpx.Response(200, content=b"{}")
+
+    transport = HttpxAsyncTransport(httpx_async_transport=httpx.MockTransport(handler))
+    try:
+        response = await transport.send(_prepared())
+    finally:
+        await transport.aclose()
+    assert response.status_code == 200
+    assert called == ["api.example"]
 
 
 async def test_httpx_async_transport_never_replays_cookies() -> None:

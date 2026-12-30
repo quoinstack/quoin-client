@@ -25,7 +25,7 @@ from quoin_client.plugins.base import (
     RequestContext,
     ResponseContext,
 )
-from quoin_client.plugins.builtin import CorrelationPlugin, IdempotencyPlugin
+from quoin_client.plugins.builtin import CorrelationPlugin, IdempotencyPlugin, UrlGuardPlugin
 from quoin_client.registry import (
     IdempotencySupport,
     Operation,
@@ -207,6 +207,17 @@ async def test_async_transport_error_classification_and_no_retry_for_unsafe() ->
     with pytest.raises(NetworkError):
         await unsafe_executor.execute("items.create", body={"name": "A"})
     assert len(unsafe_transport.requests) == 1
+    non_retryable_transport = AsyncFakeTransport([NetworkError("permanent", retryable=False)])
+    non_retryable_executor = AsyncExecutor(
+        non_retryable_transport,
+        registry=build_registry(),
+        base_url=BASE,
+        retry=RetryPolicy(max_attempts=3, base=0.001, cap=0.001),
+        sleep=AsyncFakeSleeper(),
+    )
+    with pytest.raises(NetworkError):
+        await non_retryable_executor.execute("items.get", path_params={"item_id": "a"})
+    assert len(non_retryable_transport.requests) == 1
     unsafe_503 = _async(
         [make_problem(503, code="busy")],
         retry=RetryPolicy(max_attempts=2, base=0.001, cap=0.001),
@@ -359,6 +370,60 @@ async def test_async_circuit_breaker_paths() -> None:
     result = await executor.execute("items.get", path_params={"item_id": "a"})
     assert isinstance(result.data, Item)
     assert breaker.state is CircuitState.CLOSED
+
+
+async def test_async_executor_uses_url_guard_async_resolver_and_cache() -> None:
+    clock = FakeClock()
+    calls: list[str] = []
+
+    async def async_resolver(host: str) -> tuple[str, ...]:
+        calls.append(host)
+        return ("93.184.216.34",)
+
+    guard = UrlGuardPlugin(
+        BASE,
+        async_resolver=async_resolver,
+        cache_ttl=60.0,
+        clock=clock,
+    )
+    transport = AsyncFakeTransport(
+        [make_response(200, {"id": "a"}), make_response(200, {"id": "b"})]
+    )
+    executor = AsyncExecutor(
+        transport,
+        registry=build_registry(),
+        base_url=BASE,
+        chain=PluginChain.build([guard]),
+        retry=RetryPolicy(max_attempts=1),
+    )
+    first = await executor.execute("items.get", path_params={"item_id": "a"})
+    second = await executor.execute("items.get", path_params={"item_id": "b"})
+    assert isinstance(first.data, Item)
+    assert isinstance(second.data, Item)
+    assert calls == ["api.example"]
+    assert len(transport.requests) == 2
+
+
+async def test_async_executor_rejects_url_guard_off_origin() -> None:
+    async def async_resolver(host: str) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    guard = UrlGuardPlugin(BASE, async_resolver=async_resolver)
+    transport = AsyncFakeTransport([make_response(200, {"id": "a"})])
+    executor = AsyncExecutor(
+        transport,
+        registry=build_registry(),
+        base_url=BASE,
+        chain=PluginChain.build([guard]),
+        retry=RetryPolicy(max_attempts=1),
+    )
+    result = await executor.execute("items.get", path_params={"item_id": "a"})
+    assert isinstance(result.data, Item)
+
+    with pytest.raises(ConfigurationError, match="leaves the configured origin"):
+        guard.validate_url("https://evil.example/api/v1/items")
+    with pytest.raises(ConfigurationError, match="leaves the configured origin"):
+        await guard.validate_url_async("https://evil.example/api/v1/items")
 
 
 async def test_async_circuit_breaker_records_transport_failure_and_4xx() -> None:

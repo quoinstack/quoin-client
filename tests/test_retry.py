@@ -37,6 +37,13 @@ def test_backoff_is_full_jitter_bounded_by_the_cap() -> None:
     assert policy.backoff(1, rand=lambda: 1.0) == 1.0
     assert policy.backoff(2, rand=lambda: 1.0) == 2.0
     assert policy.backoff(10, rand=lambda: 1.0) == 8.0
+    assert policy.backoff(10**9, rand=lambda: 1.0) == 8.0
+    assert policy.backoff(4096, rand=lambda: 0.5) == 4.0
+    assert policy.backoff(1024, rand=lambda: 1.0) == 8.0
+    tiny = RetryPolicy(base=1e-300, cap=8.0)
+    assert tiny.backoff(3000, rand=lambda: 1.0) == 8.0
+    capped = RetryPolicy(base=8.0, cap=8.0)
+    assert capped.backoff(1, rand=lambda: 1.0) == 8.0
     with pytest.raises(ValueError):
         policy.backoff(0)
 

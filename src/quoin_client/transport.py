@@ -189,6 +189,7 @@ class HttpxSyncTransport:
         self._client = httpx.Client(
             follow_redirects=False,
             verify=True,
+            trust_env=False,
             limits=httpx.Limits(
                 max_connections=max_connections,
                 max_keepalive_connections=max_keepalive_connections,
@@ -242,6 +243,7 @@ class HttpxAsyncTransport:
         self._client = httpx.AsyncClient(
             follow_redirects=False,
             verify=True,
+            trust_env=False,
             limits=httpx.Limits(
                 max_connections=max_connections,
                 max_keepalive_connections=max_keepalive_connections,
@@ -288,6 +290,14 @@ def normalize_base_url(
     """
     if not isinstance(api_prefix, str) or not api_prefix.startswith("/"):
         raise ConfigurationError("api_prefix must be an absolute path such as '/api/v1'")
+    if api_prefix.startswith("//"):
+        raise ConfigurationError("api_prefix must be a path, not a network-path reference")
+    if any(char.isspace() or ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in api_prefix):
+        raise ConfigurationError("api_prefix must not contain whitespace or control characters")
+    if "?" in api_prefix or "#" in api_prefix:
+        raise ConfigurationError("api_prefix must not contain a query or fragment")
+    if any(segment in (".", "..") for segment in api_prefix.split("/")):
+        raise ConfigurationError("api_prefix must not contain dot segments")
     prefix = api_prefix.rstrip("/")
     if not prefix or prefix == "/":
         raise ConfigurationError("api_prefix must not be empty or '/'")
@@ -312,6 +322,8 @@ def normalize_base_url(
         raise ConfigurationError("base URL must not contain a query or fragment")
 
     path = parts.path.rstrip("/")
+    if any(segment == ".." for segment in path.split("/")):
+        raise ConfigurationError("base URL path must not contain '..' dot segments")
     if prefix.startswith("/api/"):
         expected_version = prefix[len("/api/") :]
         match = _API_PATH_RE.search(path)

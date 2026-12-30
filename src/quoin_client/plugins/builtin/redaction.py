@@ -28,6 +28,11 @@ class RedactionPlugin(Plugin):
     def __init__(self, secrets: Iterable[str | SecretStr] = ()) -> None:
         self._redactor = Redactor(secrets)
 
+    @property
+    def redactor(self) -> Redactor:
+        """This plugin's configured redactor, so executors can merge it."""
+        return self._redactor
+
     def merged_with(self, other: RedactionPlugin) -> RedactionPlugin:
         """A plugin that scrubs the secrets of both this and ``other``."""
         combined = RedactionPlugin()

@@ -638,6 +638,30 @@ def test_non_transport_client_errors_from_transport_are_not_retried() -> None:
     with pytest.raises(ConfigurationError):
         config_executor.execute("items.get", path_params={"item_id": "a"})
 
+    non_retryable_executor, non_retryable_transport = make_executor(
+        [NetworkError("permanent failure", retryable=False)],
+        retry=RetryPolicy(max_attempts=3, base=0.001, cap=0.001),
+        sleep=lambda seconds: None,
+    )
+    with pytest.raises(NetworkError) as caught:
+        non_retryable_executor.execute("items.get", path_params={"item_id": "a"})
+    assert caught.value.retryable is False
+    assert len(non_retryable_transport.requests) == 1
+
+
+def test_model_response_rejects_empty_204_and_205() -> None:
+    for status in (204, 205):
+        executor, _ = make_executor([make_response(status)])
+        with pytest.raises(ProtocolError, match=f"{status} with no body; expected Item"):
+            executor.execute("items.get", path_params={"item_id": "a"})
+        array_executor, _ = make_executor([make_response(status)])
+        with pytest.raises(ProtocolError, match=f"{status} with no body; expected Item"):
+            array_executor.execute("items.array")
+    model_none_204, _ = make_executor([make_response(204)])
+    assert model_none_204.execute("items.meta").data is None
+    array_free_204, _ = make_executor([make_response(204)])
+    assert array_free_204.execute("items.free_array").data is None
+
 
 def test_errors_are_redacted_from_messages_fields_and_notes() -> None:
     secret = "app_secret_token_12345"
@@ -693,13 +717,50 @@ def test_redaction_plugin_applies_redacted_message_and_details() -> None:
     executor, _ = make_executor(
         [make_problem(401, code="authentication_failed", detail=f"bad {secret}")],
         chain=PluginChain.build([RedactionPlugin(secrets=[secret]), DetailPlugin()]),
-        redact_secrets=[secret],
     )
     with pytest.raises(AuthenticationError) as caught:
         executor.execute("items.get", path_params={"item_id": "a"})
     assert secret not in caught.value.message
     assert "[REDACTED]" in caught.value.message
+    assert caught.value.problem is not None
+    assert secret not in caught.value.problem.detail
     notes = getattr(caught.value, "__notes__", [])
+    assert notes
+    assert all(secret not in note for note in notes)
+
+
+def test_redaction_plugin_scrubs_issues_recorded_by_best_effort_plugins() -> None:
+    secret = "app_secret_token_12345"
+
+    class NoisyBestEffort(Plugin):
+        id = "noisy"
+        best_effort = True
+
+        def before_request(self, ctx: RequestContext) -> None:
+            raise RuntimeError(f"request leaked {secret}")
+
+        def after_response(self, ctx: ResponseContext) -> None:
+            raise RuntimeError(f"response leaked {secret}")
+
+    chain = PluginChain.build([NoisyBestEffort(), RedactionPlugin(secrets=[secret])])
+    success_executor, _ = make_executor(
+        [make_response(200, {"id": "a"})],
+        chain=chain,
+        validate_body=True,
+    )
+    result = success_executor.execute("items.get", path_params={"item_id": "a"})
+    assert len(result.plugin_issues) == 2
+    assert all(secret not in issue.message for issue in result.plugin_issues)
+    assert all("[REDACTED]" in issue.message for issue in result.plugin_issues)
+
+    failing_executor, _ = make_executor(
+        [make_problem(404, code="missing")],
+        chain=chain,
+    )
+    with pytest.raises(NotFoundError) as caught:
+        failing_executor.execute("items.get", path_params={"item_id": "a"})
+    notes = getattr(caught.value, "__notes__", [])
+    assert any("plugin noisy:" in note for note in notes)
     assert all(secret not in note for note in notes)
 
 

@@ -111,10 +111,23 @@ class RetryPolicy:
         return status in RETRYABLE_STATUSES
 
     def backoff(self, attempt: int, *, rand: Callable[[], float] = random.random) -> float:
-        """Full-jitter backoff for the retry that follows ``attempt`` (1-based)."""
+        """Full-jitter backoff for the retry that follows ``attempt`` (1-based).
+
+        The exponential ceiling is computed with a bounded ``ldexp`` so a huge
+        attempt number cannot overflow before it is clamped to ``cap``.
+        """
         if attempt < 1:
             raise ValueError("attempt must be >= 1")
-        ceiling = min(self.cap, self.base * 2 ** (attempt - 1))
+        exponent = attempt - 1
+        if self.base >= self.cap or exponent >= 4096:
+            ceiling = self.cap
+        else:
+            try:
+                scaled = math.ldexp(self.base, exponent)
+            except OverflowError:
+                ceiling = self.cap
+            else:
+                ceiling = min(self.cap, scaled)
         return rand() * ceiling
 
     def retry_after_delay(self, retry_after: float | None) -> float | None:

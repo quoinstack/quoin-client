@@ -52,16 +52,21 @@ stays standalone and never imports a host or sibling repo.
   SQLAlchemy or any host/server package.
 - Keep generated clients and app-specific operations/models/error taxonomies
   host-local. Shared code must not branch on an operation id or app name.
-- TLS verification is always on and redirects are always off in the httpx
-  transports; do not add a switch for either. Cookies are never replayed.
+- TLS verification is always on, redirects are always off and `trust_env=False`
+  in the httpx transports; do not add a switch for any of them. Cookies are
+  never replayed and proxy/SSL environment variables are ignored.
 - Response bodies are bounded by `max_response_bytes`; never read an unbounded
   body into memory.
 - Secrets/tokens never appear in a repr, exception message, note or log line.
   Prepared requests and raw responses redact credential headers; executor
   errors are scrubbed with configured secrets and token patterns.
 - Retry is owned solely by the executor. Safe methods may retry; `PUT`/`DELETE`
-  only with `retry_safe` and a documented reason; `POST`/`PATCH` never by
-  default. Backoff, elapsed budget, attempts and `Retry-After` are bounded.
+  only with `retry_safe` and a documented reason; `POST`/`PATCH` are rejected
+  for `retry_safe` and never retried by default. Backoff, elapsed budget,
+  attempts and `Retry-After` are bounded.
+- `UrlGuardPlugin` rejects explicit non-public address classes, caches
+  resolved public hostnames for `cache_ttl`, and uses an async/offloaded
+  resolver path from async executors.
 - Tests are behavioral and deterministic: no network and no real sleeps. Use
   `quoin_client.testing` fake transports, fake clock and recording sleepers.
   Every new branch gets a meaningful test, not just a coverage hit.

@@ -37,25 +37,30 @@ lock and install the development environment with `uv sync --frozen` (see
 - **Transport** (`quoin_client.transport`): `Timeout`, `PreparedRequest`,
   `RawResponse`, `SyncTransport`/`AsyncTransport` protocols,
   `HttpxSyncTransport`/`HttpxAsyncTransport` and `normalize_base_url`.
-  Redirects are permanently off, TLS verification is permanently on, cookies
-  are never replayed and response reads are bounded by `max_response_bytes`.
+  Redirects are permanently off, TLS verification is permanently on,
+  `trust_env=False` (proxy/TLS environment variables are ignored), cookies are
+  never replayed and response reads are bounded by `max_response_bytes`.
   Reprs redact credential-bearing headers.
 - **Retry** (`quoin_client.retry`): `RetryPolicy` with safe-method and
-  `retry_safe` rules, transient statuses (`429`, `502`, `503`, `504`), bounded
+  `retry_safe` rules (only `PUT`/`DELETE`; `POST`/`PATCH` are rejected in
+  validation), transient statuses (`429`, `502`, `503`, `504`), bounded
   full-jitter backoff, `Retry-After` parsing and cap, and injectable clock,
   sleeper and random source.
 - **Registry and executor** (`quoin_client.registry`,
   `quoin_client.executor`): declarative `Operation` metadata with validation,
   and `SyncExecutor`/`AsyncExecutor` for path/query/header/body rendering,
   response parsing, problem mapping, retries, plugins and optional circuit
-  breaking. Concrete `operations.py`, models and resources stay host-local.
+  breaking. `204`/`205` responses are accepted only for `NO_CONTENT` responses
+  or operations without a response model. Concrete `operations.py`, models and
+  resources stay host-local.
 - **Errors** (`quoin_client.errors`): configurable `ClientError` base,
   `Problem`/`FieldError` parsing from RFC 9457 bodies, status/network/timeout
   error types, `ErrorMapper` hooks (custom base, status/code overrides,
-  pre-mapping hook) and secret redaction.
+  pre-mapping hook) and secret redaction across every error/problem text field
+  and recorded plugin issue.
 - **Plugins** (`quoin_client.plugins`): typed plugin contexts, ordered
-  `PluginChain`, best-effort issues and optional built-in auth, correlation,
-  redaction, URL-guard and idempotency plugins.
+  `PluginChain` (sync and async request hooks), best-effort issues and optional
+  built-in auth, correlation, redaction, URL-guard and idempotency plugins.
 - **Pagination** (`quoin_client.pagination`): configurable offset, page-number
   and cursor iteration with envelope keys, total headers, probe rows, page
   size caps, hard row caps and sync/async parity.
@@ -168,17 +173,30 @@ mapper = ErrorMapper(base=MyClientError, hook=hook)
 
 - `normalize_base_url` accepts absolute `https` URLs only; plain `http`
   requires `allow_insecure_http=True` and userinfo/query/fragment are rejected.
-- The httpx transports always verify TLS and never follow redirects; there is
-  no constructor switch for either. Cookies are cleared around every send.
+  `api_prefix` rejects `?`, `#`, whitespace/control characters, network-path
+  `//...` prefixes and `.`/`..` dot segments; base URLs with `..` path segments
+  are also rejected.
+- The httpx transports always verify TLS, never follow redirects and construct
+  clients with `trust_env=False`; there is no constructor switch for any of
+  them. Proxy/SSL environment variables cannot redirect them. Cookies are
+  cleared around every send.
 - Response bodies are read with `DEFAULT_MAX_RESPONSE_BYTES` (bounded by
   `MAX_RESPONSE_BYTES`) and exceeding the bound raises
   `ResponseTooLargeError`.
 - Prepared requests, raw responses and client errors redact credential headers
-  and token-shaped values; pass tokens/secrets through `Redactor`,
-  `RedactionPlugin` or the executor's `redact_secrets` as appropriate.
+  and token-shaped values. The executor merges secrets from configured
+  `redact_secrets` and `RedactionPlugin` instances and performs a final
+  redaction pass after every `on_error` hook; recorded best-effort
+  `PluginIssue.message` values are scrubbed too.
 - Retries are limited to safe methods (and `PUT`/`DELETE` when an operation
-  declares `retry_safe` with a reason), transient statuses and transport
-  errors, with bounded attempts, elapsed time and `Retry-After` cap.
+  declares `retry_safe` with a reason; `POST`/`PATCH` cannot), transient
+  statuses and retryable transport errors, with bounded attempts, elapsed time
+  and `Retry-After` cap.
+- `UrlGuardPlugin` rejects loopback, link-local, private, reserved, multicast
+  and unspecified addresses explicitly (including IPv4-mapped IPv6), caches
+  resolved public hostnames for `cache_ttl` seconds (default 300, `0`
+  disables), and provides `before_request_async`/`validate_url_async` using an
+  optional `async_resolver` or `asyncio.to_thread` for the sync resolver.
 
 ## Configuration
 

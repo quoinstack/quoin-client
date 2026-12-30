@@ -94,6 +94,17 @@ def path_placeholders(path: str) -> tuple[str, ...]:
     return tuple(_PLACEHOLDER_RE.findall(path))
 
 
+def _normalize_enum(value: object, enum_type: type[Any]) -> object:
+    if isinstance(value, enum_type):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_type(value)
+        except ValueError:
+            return value
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Operation:
     """One API endpoint as declarative metadata."""
@@ -127,6 +138,13 @@ class Operation:
         object.__setattr__(self, "method", self.method.upper())
         object.__setattr__(self, "path_params", tuple(self.path_params))
         object.__setattr__(self, "query_params", tuple(self.query_params))
+        object.__setattr__(self, "required_scope", _normalize_enum(self.required_scope, Scope))
+        object.__setattr__(self, "response_kind", _normalize_enum(self.response_kind, ResponseKind))
+        object.__setattr__(
+            self, "idempotency", _normalize_enum(self.idempotency, IdempotencySupport)
+        )
+        object.__setattr__(self, "replay", _normalize_enum(self.replay, ReplaySemantics))
+        object.__setattr__(self, "pagination", _normalize_enum(self.pagination, PaginationKind))
 
 
 class OperationRegistry:
@@ -208,32 +226,45 @@ class OperationRegistry:
 
             if operation.method not in _SUPPORTED_METHODS:
                 problems.append(f"{label}: unsupported HTTP method {operation.method!r}")
-            if operation.required_scope is Scope.WRITE and operation.method in SAFE_METHODS:
-                problems.append(f"{label}: write scope on safe method {operation.method}")
-            if operation.required_scope is Scope.READ and operation.method not in SAFE_METHODS:
-                if not operation.scope_reason.strip():
-                    problems.append(
-                        f"{label}: read scope on unsafe method {operation.method}"
-                        " needs an explicit scope_reason"
-                    )
-            if operation.required_scope not in (Scope.READ, Scope.WRITE):
-                problems.append(f"{label}: unknown required_scope {operation.required_scope!r}")
+            scope = operation.required_scope
+            if not isinstance(scope, Scope):
+                problems.append(f"{label}: unknown required_scope {scope!r}")
+            else:
+                if scope is Scope.WRITE and operation.method in SAFE_METHODS:
+                    problems.append(f"{label}: write scope on safe method {operation.method}")
+                if scope is Scope.READ and operation.method not in SAFE_METHODS:
+                    if not operation.scope_reason.strip():
+                        problems.append(
+                            f"{label}: read scope on unsafe method {operation.method}"
+                            " needs an explicit scope_reason"
+                        )
 
-            if operation.response_kind is ResponseKind.NO_CONTENT:
-                if operation.response_model is not None:
-                    problems.append(f"{label}: no-content response declares a model")
+            response_kind = operation.response_kind
+            if not isinstance(response_kind, ResponseKind):
+                problems.append(f"{label}: unknown response_kind {response_kind!r}")
+            else:
+                if response_kind is ResponseKind.NO_CONTENT:
+                    if operation.response_model is not None:
+                        problems.append(f"{label}: no-content response declares a model")
+                if response_kind is ResponseKind.PAGE and operation.response_model is None:
+                    problems.append(f"{label}: page response needs a response model")
+            idempotency = operation.idempotency
+            if not isinstance(idempotency, IdempotencySupport):
+                problems.append(f"{label}: unknown idempotency {idempotency!r}")
+            replay = operation.replay
+            if not isinstance(replay, ReplaySemantics):
+                problems.append(f"{label}: unknown replay {replay!r}")
+            if not isinstance(operation.pagination, PaginationKind):
+                problems.append(f"{label}: unknown pagination {operation.pagination!r}")
+
             if operation.request_optional and operation.request_model is None:
                 problems.append(f"{label}: request_optional without a request model")
-            if (
-                operation.response_kind is not ResponseKind.MODEL
-                and operation.response_model is None
-                and operation.response_kind is ResponseKind.PAGE
-            ):
-                problems.append(f"{label}: page response needs a response model")
 
             if (
-                operation.replay is not ReplaySemantics.NONE
-                and operation.idempotency is IdempotencySupport.NONE
+                isinstance(replay, ReplaySemantics)
+                and isinstance(idempotency, IdempotencySupport)
+                and replay is not ReplaySemantics.NONE
+                and idempotency is IdempotencySupport.NONE
             ):
                 problems.append(f"{label}: replay semantics without idempotency support")
 
@@ -260,7 +291,9 @@ class OperationRegistry:
                 if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
                     problems.append(f"{label}: page_size_cap must be an integer >= 1")
 
-            if (
+            if operation.retry_safe and operation.method in {"POST", "PATCH"}:
+                problems.append(f"{label}: retry_safe is not allowed on {operation.method}")
+            elif (
                 operation.retry_safe
                 and operation.method not in SAFE_METHODS
                 and not operation.retry_reason.strip()

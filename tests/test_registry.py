@@ -109,8 +109,6 @@ def test_valid_optional_features() -> None:
         pagination=PaginationKind.PAGE,
         idempotency=IdempotencySupport.OPTIONAL,
         replay=ReplaySemantics.HEADER,
-        retry_safe=True,
-        retry_reason="idempotent server operation",
         timeout_seconds=MAX_TIMEOUT_SECONDS,
         items_field="entries",
         total_field="total",
@@ -119,6 +117,15 @@ def test_valid_optional_features() -> None:
     )
     registry = OperationRegistry([operation])
     registry.validate()
+    put_operation = make_operation(
+        id="items.put",
+        method="PUT",
+        path="/items/{item_id}",
+        required_scope=Scope.WRITE,
+        retry_safe=True,
+        retry_reason="idempotent replace",
+    )
+    OperationRegistry([put_operation]).validate()
 
 
 def test_valid_required_idempotency() -> None:
@@ -181,7 +188,15 @@ def test_valid_required_idempotency() -> None:
         ({"page_size_cap": True}, "page_size_cap must be an integer >= 1"),
         (
             {"method": "POST", "required_scope": Scope.WRITE, "retry_safe": True},
-            "retry_safe write POST needs a retry_reason",
+            "retry_safe is not allowed on POST",
+        ),
+        (
+            {"method": "PATCH", "required_scope": Scope.WRITE, "retry_safe": True},
+            "retry_safe is not allowed on PATCH",
+        ),
+        (
+            {"method": "PUT", "required_scope": Scope.WRITE, "retry_safe": True},
+            "retry_safe write PUT needs a retry_reason",
         ),
     ],
 )
@@ -203,3 +218,46 @@ def test_invalid_scope_reason_blank_is_rejected() -> None:
     operation = make_operation(method="POST", required_scope=Scope.READ, scope_reason="   ")
     with pytest.raises(ConfigurationError, match="needs an explicit scope_reason"):
         OperationRegistry([operation]).validate()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "fragment"),
+    [
+        ("required_scope", "bogus", "unknown required_scope"),
+        ("response_kind", "bogus", "unknown response_kind"),
+        ("idempotency", "bogus", "unknown idempotency"),
+        ("replay", "bogus", "unknown replay"),
+        ("pagination", "bogus", "unknown pagination"),
+    ],
+)
+def test_malformed_string_enums_are_rejected(field: str, value: str, fragment: str) -> None:
+    overrides: dict[str, object] = {
+        "method": "POST",
+        "required_scope": Scope.WRITE,
+        field: value,
+    }
+    operation = make_operation(**overrides)
+    with pytest.raises(ConfigurationError, match=fragment):
+        OperationRegistry([operation]).validate()
+
+
+def test_valid_string_enums_are_normalized() -> None:
+    operation = Operation(
+        id="items.search",
+        method="POST",
+        path="/items/search",
+        resource="items",
+        required_scope="read",  # type: ignore[arg-type]
+        scope_reason="search is read-only",
+        response_kind="array",  # type: ignore[arg-type]
+        idempotency="optional",  # type: ignore[arg-type]
+        replay="header",  # type: ignore[arg-type]
+        pagination="cursor",  # type: ignore[arg-type]
+        response_model=Item,
+    )
+    assert operation.required_scope is Scope.READ
+    assert operation.response_kind is ResponseKind.ARRAY
+    assert operation.idempotency is IdempotencySupport.OPTIONAL
+    assert operation.replay is ReplaySemantics.HEADER
+    assert operation.pagination is PaginationKind.CURSOR
+    OperationRegistry([operation]).validate()

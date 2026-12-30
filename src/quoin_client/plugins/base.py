@@ -489,6 +489,10 @@ class Plugin(ABC):  # noqa: B024 - every hook is optional by design
     def before_request(self, ctx: RequestContext) -> None:  # noqa: B027
         """Mutate the outgoing request; raising aborts before it is sent."""
 
+    async def before_request_async(self, ctx: RequestContext) -> None:
+        """Async request hook; defaults to the sync :meth:`before_request`."""
+        self.before_request(ctx)
+
     def after_response(self, ctx: ResponseContext) -> None:  # noqa: B027
         """Observe a successful response."""
 
@@ -554,6 +558,11 @@ class PluginChain:
         for plugin in self._request_order():
             self._invoke(plugin, "before_request", ctx)
 
+    async def before_request_async(self, ctx: RequestContext) -> None:
+        """Run async-capable request hooks in the same order as sync."""
+        for plugin in self._request_order():
+            await self._invoke_async(plugin, "before_request_async", ctx)
+
     def after_response(self, ctx: ResponseContext) -> None:
         """Run response hooks in reverse order."""
         for plugin in reversed(self._plugins):
@@ -586,7 +595,26 @@ class PluginChain:
         return (*rest, *deferred)
 
     @staticmethod
+    def _handle_hook_failure(
+        plugin: Plugin,
+        hook: str,
+        ctx: RequestContext | ResponseContext | ErrorContext,
+        exc: Exception,
+    ) -> None:
+        if plugin.best_effort:
+            ctx._record_issue(PluginIssue(plugin.id, f"{type(exc).__name__}: {exc}"))
+            return
+        if isinstance(exc, ClientError):
+            # A plugin deliberately raised a typed client error (for
+            # example a read-only guard's PermissionDeniedError): keep it.
+            raise exc
+        raise PluginError(
+            f"plugin {plugin.id!r} failed in {hook}: {exc}", plugin_id=plugin.id
+        ) from exc
+
+    @classmethod
     def _invoke(
+        cls,
         plugin: Plugin,
         hook: str,
         ctx: RequestContext | ResponseContext | ErrorContext,
@@ -594,13 +622,16 @@ class PluginChain:
         try:
             getattr(plugin, hook)(ctx)
         except Exception as exc:
-            if plugin.best_effort:
-                ctx._record_issue(PluginIssue(plugin.id, f"{type(exc).__name__}: {exc}"))
-                return
-            if isinstance(exc, ClientError):
-                # A plugin deliberately raised a typed client error (for
-                # example a read-only guard's PermissionDeniedError): keep it.
-                raise
-            raise PluginError(
-                f"plugin {plugin.id!r} failed in {hook}: {exc}", plugin_id=plugin.id
-            ) from exc
+            cls._handle_hook_failure(plugin, hook, ctx, exc)
+
+    @classmethod
+    async def _invoke_async(
+        cls,
+        plugin: Plugin,
+        hook: str,
+        ctx: RequestContext | ResponseContext | ErrorContext,
+    ) -> None:
+        try:
+            await getattr(plugin, hook)(ctx)
+        except Exception as exc:
+            cls._handle_hook_failure(plugin, hook, ctx, exc)

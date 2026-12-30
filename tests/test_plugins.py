@@ -319,12 +319,36 @@ def test_url_guard_rejects_origin_userinfo_and_non_http() -> None:
 
 @pytest.mark.parametrize(
     "address",
-    ["127.0.0.1", "169.254.169.254", "192.168.1.10", "0.0.0.0", "::1", "fd00::1"],
+    [
+        "127.0.0.1",
+        "169.254.169.254",
+        "192.168.1.10",
+        "0.0.0.0",
+        "::1",
+        "fd00::1",
+        "224.0.0.1",
+        "224.0.0.251",
+        "239.255.255.250",
+        "ff02::1",
+        "ff05::1:3",
+        "fe80::1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::ffff:224.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.5",
+    ],
 )
 def test_url_guard_blocks_literal_non_public_addresses(address: str) -> None:
     url = f"https://[{address}]" if ":" in address else f"https://{address}"
     with pytest.raises(ConfigurationError, match="non-public"):
         UrlGuardPlugin(url, resolver=lambda host: ())
+
+
+@pytest.mark.parametrize("address", ["224.0.0.1", "ff02::1", "::ffff:224.0.0.1"])
+def test_url_guard_blocks_resolved_multicast_addresses(address: str) -> None:
+    with pytest.raises(ConfigurationError, match="non-public"):
+        UrlGuardPlugin("https://api.example.com", resolver=lambda host: (address,))
 
 
 @pytest.mark.parametrize("host", ["localhost", "metadata.google.internal", "app.localhost"])
@@ -401,6 +425,122 @@ def test_url_guard_default_resolver_uses_socket_answers(
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
     guard = UrlGuardPlugin("https://api.example.com")
     guard.validate_url("https://api.example.com/x")
+
+
+@pytest.mark.parametrize("cache_ttl", [-1, float("inf"), float("nan"), True, "10"])
+def test_url_guard_rejects_invalid_cache_ttl(cache_ttl: object) -> None:
+    with pytest.raises(ConfigurationError, match="cache_ttl"):
+        UrlGuardPlugin(
+            "https://api.example.com",
+            resolver=lambda host: ("93.184.216.34",),
+            cache_ttl=cache_ttl,  # type: ignore[arg-type]
+        )
+
+
+def test_url_guard_caches_resolved_hostnames_until_ttl_expires() -> None:
+    from quoin_client.testing import FakeClock
+
+    clock = FakeClock()
+    calls: list[str] = []
+
+    def resolver(host: str) -> tuple[str, ...]:
+        calls.append(host)
+        return ("93.184.216.34",)
+
+    guard = UrlGuardPlugin(
+        "https://api.example.com",
+        resolver=resolver,
+        cache_ttl=10.0,
+        clock=clock,
+    )
+    assert calls == ["api.example.com"]  # constructor validation
+    guard.validate_url("https://api.example.com/x")
+    guard.validate_url("https://api.example.com/y")
+    assert calls == ["api.example.com", "api.example.com"]
+    clock.advance(11.0)
+    guard.validate_url("https://api.example.com/z")
+    assert calls == ["api.example.com", "api.example.com", "api.example.com"]
+    guard.validate_url("https://api.example.com/again")
+    assert calls == ["api.example.com", "api.example.com", "api.example.com"]
+    guard.clear_cache()
+    guard.validate_url("https://api.example.com/after-clear")
+    assert calls == [
+        "api.example.com",
+        "api.example.com",
+        "api.example.com",
+        "api.example.com",
+    ]
+
+    uncached: list[str] = []
+
+    def uncached_resolver(host: str) -> tuple[str, ...]:
+        uncached.append(host)
+        return ("93.184.216.34",)
+
+    no_cache = UrlGuardPlugin(
+        "https://api.example.com",
+        resolver=uncached_resolver,
+        cache_ttl=0,
+        clock=clock,
+    )
+    no_cache.validate_url("https://api.example.com/x")
+    no_cache.validate_url("https://api.example.com/y")
+    assert uncached == ["api.example.com", "api.example.com", "api.example.com"]
+
+
+async def test_url_guard_async_resolver_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from quoin_client.testing import FakeClock
+
+    clock = FakeClock()
+    calls: list[str] = []
+
+    async def async_resolver(host: str) -> tuple[str, ...]:
+        calls.append(host)
+        return ("93.184.216.34",)
+
+    guard = UrlGuardPlugin(
+        "https://api.example.com",
+        resolver=lambda host: ("93.184.216.34",),
+        async_resolver=async_resolver,
+        cache_ttl=60.0,
+        clock=clock,
+    )
+    assert calls == []
+    await guard.validate_url_async("https://api.example.com/x")
+    await guard.validate_url_async("https://api.example.com/y")
+    assert calls == ["api.example.com"]
+    clock.advance(61.0)
+    await guard.validate_url_async("https://api.example.com/z")
+    assert calls == ["api.example.com", "api.example.com"]
+
+    async def failing_resolver(host: str) -> tuple[str, ...]:
+        raise OSError("dns down")
+
+    with pytest.raises(ConfigurationError, match="could not resolve"):
+        await UrlGuardPlugin(
+            "https://api.example.com",
+            async_resolver=failing_resolver,
+        ).validate_url_async("https://api.example.com/x")
+
+    offloaded: list[object] = []
+    real_to_thread = asyncio.to_thread
+
+    async def fake_to_thread(func: object, *args: object, **kwargs: object) -> object:
+        offloaded.append(func)
+        return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("quoin_client.plugins.builtin.url_guard.asyncio.to_thread", fake_to_thread)
+    guard_thread = UrlGuardPlugin(
+        "https://api.example.com",
+        resolver=lambda host: ("93.184.216.34",),
+        cache_ttl=0,
+    )
+    await guard_thread.validate_url_async("https://api.example.com/x")
+    assert offloaded
 
 
 def test_idempotency_plugin_rules() -> None:
