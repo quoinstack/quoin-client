@@ -12,7 +12,10 @@ Resolved public hostnames are cached for ``cache_ttl`` seconds (default 300,
 ``0`` disables caching) so a request burst does not repeat DNS on every call.
 The async request hook uses an optional ``async_resolver`` or offloads the sync
 resolver to a worker thread with ``asyncio.to_thread`` so it never blocks the
-event loop.
+event loop. When ``async_resolver`` is supplied the constructor runs only the
+static hostname precheck and defers DNS resolution to request time (the async
+path uses ``async_resolver``; a sync path uses ``resolver`` when given, falling
+back to the default resolver).
 
 Residual risk: validation happens before httpx connects, so a malicious
 resolver could return a public address during validation and a private one at
@@ -110,13 +113,14 @@ class UrlGuardPlugin(Plugin):
         self._clock = clock
         self._cache: dict[str, float] = {}
         self._cache_lock = threading.Lock()
-        if self._resolver is None and self._async_resolver is not None:
-            # Async-only guards defer DNS for the base host to the first async
-            # request instead of blocking construction with a sync lookup.
+        if self._async_resolver is not None:
+            # Static prechecks only: never call a sync resolver eagerly when
+            # an async resolver is configured. DNS is deferred to request time
+            # so the async path uses async_resolver and sync uses its fallback.
             self._precheck_hostname(self._host)
         else:
             # Validate the base host once without seeding the request cache:
-            # the first request still chooses sync vs async resolution.
+            # the first request still resolves through the sync resolver.
             self._check_network(self._host, remember=False)
         self._origin = f"{self._scheme}://{self._host}:{self._port}"
 

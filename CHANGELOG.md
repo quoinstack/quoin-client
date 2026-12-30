@@ -13,11 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   TLS environment variables cannot alter requests; `api_prefix` validation
   rejects queries, fragments, whitespace/control characters, `//` prefixes and
   dot segments.
-- `UrlGuardPlugin` rejects unicast/multicast/link-local/private/reserved/
-  loopback/unspecified addresses explicitly (including IPv4-mapped IPv6),
-  caches resolved hostnames for `cache_ttl` seconds, and supports async
+- `UrlGuardPlugin` rejects non-public addresses (including multicast,
+  link-local, private, reserved, loopback, unspecified and IPv4-mapped IPv6
+  forms), caches resolved hostnames for `cache_ttl` seconds, and supports async
   request validation with an optional `async_resolver` or `asyncio.to_thread`
-  offload from async executors.
+  offload from async executors. Supplying `async_resolver` defers DNS
+  resolution from construction to request time (static prechecks still run).
+- Plugins that override only `before_request_async` now require
+  `AsyncExecutor`; `SyncExecutor` rejects them with `ConfigurationError`
+  instead of silently skipping the hook.
 - Executor failure finalization merges `RedactionPlugin` secrets with
   `redact_secrets`, redacts after every `on_error` hook, and scrubs recorded
   best-effort plugin issues; `redact_error` covers all error/problem text

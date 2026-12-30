@@ -61,6 +61,9 @@ lock and install the development environment with `uv sync --frozen` (see
 - **Plugins** (`quoin_client.plugins`): typed plugin contexts, ordered
   `PluginChain` (sync and async request hooks), best-effort issues and optional
   built-in auth, correlation, redaction, URL-guard and idempotency plugins.
+  Plugins overriding only `before_request_async` run under `AsyncExecutor`;
+  `SyncExecutor` rejects them with `ConfigurationError` rather than silently
+  skipping the hook.
 - **Pagination** (`quoin_client.pagination`): configurable offset, page-number
   and cursor iteration with envelope keys, total headers, probe rows, page
   size caps, hard row caps and sync/async parity.
@@ -192,11 +195,13 @@ mapper = ErrorMapper(base=MyClientError, hook=hook)
   declares `retry_safe` with a reason; `POST`/`PATCH` cannot), transient
   statuses and retryable transport errors, with bounded attempts, elapsed time
   and `Retry-After` cap.
-- `UrlGuardPlugin` rejects loopback, link-local, private, reserved, multicast
-  and unspecified addresses explicitly (including IPv4-mapped IPv6), caches
-  resolved public hostnames for `cache_ttl` seconds (default 300, `0`
-  disables), and provides `before_request_async`/`validate_url_async` using an
-  optional `async_resolver` or `asyncio.to_thread` for the sync resolver.
+- `UrlGuardPlugin` rejects non-public addresses (loopback, link-local, private,
+  reserved, multicast, unspecified and IPv4-mapped IPv6 forms), caches resolved
+  public hostnames for `cache_ttl` seconds (default 300, `0` disables), and
+  provides `before_request_async`/`validate_url_async` using an optional
+  `async_resolver` or `asyncio.to_thread` for the sync resolver. When
+  `async_resolver` is supplied, the constructor runs only static prechecks and
+  defers DNS resolution to request time.
 
 ## Configuration
 

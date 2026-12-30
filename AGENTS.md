@@ -65,8 +65,11 @@ stays standalone and never imports a host or sibling repo.
   for `retry_safe` and never retried by default. Backoff, elapsed budget,
   attempts and `Retry-After` are bounded.
 - `UrlGuardPlugin` rejects explicit non-public address classes, caches
-  resolved public hostnames for `cache_ttl`, and uses an async/offloaded
-  resolver path from async executors.
+  resolved public hostnames for `cache_ttl`, defers DNS resolution from
+  construction when `async_resolver` is supplied, and uses an
+  async/offloaded resolver path from async executors.
+- Async-only plugins (overriding only `before_request_async`) require
+  `AsyncExecutor`; `SyncExecutor` rejects them with `ConfigurationError`.
 - Tests are behavioral and deterministic: no network and no real sleeps. Use
   `quoin_client.testing` fake transports, fake clock and recording sleepers.
   Every new branch gets a meaningful test, not just a coverage hit.

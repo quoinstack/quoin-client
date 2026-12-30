@@ -497,6 +497,11 @@ async def test_url_guard_async_resolver_and_cache(
 
     clock = FakeClock()
     calls: list[str] = []
+    sync_calls: list[str] = []
+
+    def sync_resolver(host: str) -> tuple[str, ...]:
+        sync_calls.append(host)
+        return ("93.184.216.34",)
 
     async def async_resolver(host: str) -> tuple[str, ...]:
         calls.append(host)
@@ -504,18 +509,21 @@ async def test_url_guard_async_resolver_and_cache(
 
     guard = UrlGuardPlugin(
         "https://api.example.com",
-        resolver=lambda host: ("93.184.216.34",),
+        resolver=sync_resolver,
         async_resolver=async_resolver,
         cache_ttl=60.0,
         clock=clock,
     )
     assert calls == []
+    assert sync_calls == []
     await guard.validate_url_async("https://api.example.com/x")
     await guard.validate_url_async("https://api.example.com/y")
     assert calls == ["api.example.com"]
+    assert sync_calls == []
     clock.advance(61.0)
     await guard.validate_url_async("https://api.example.com/z")
     assert calls == ["api.example.com", "api.example.com"]
+    assert sync_calls == []
 
     async def failing_resolver(host: str) -> tuple[str, ...]:
         raise OSError("dns down")
@@ -541,6 +549,27 @@ async def test_url_guard_async_resolver_and_cache(
     )
     await guard_thread.validate_url_async("https://api.example.com/x")
     assert offloaded
+
+
+def test_url_guard_both_resolvers_defer_sync_constructor_call() -> None:
+    sync_calls: list[str] = []
+
+    def sync_resolver(host: str) -> tuple[str, ...]:
+        sync_calls.append(host)
+        return ("93.184.216.34",)
+
+    async def async_resolver(host: str) -> tuple[str, ...]:
+        raise AssertionError("async resolver should not be called for sync validation")
+
+    guard = UrlGuardPlugin(
+        "https://api.example.com",
+        resolver=sync_resolver,
+        async_resolver=async_resolver,
+        cache_ttl=0,
+    )
+    assert sync_calls == []
+    guard.validate_url("https://api.example.com/x")
+    assert sync_calls == ["api.example.com"]
 
 
 def test_idempotency_plugin_rules() -> None:
@@ -666,6 +695,25 @@ def test_non_best_effort_plugin_failure_wraps_in_plugin_error() -> None:
     with pytest.raises(PluginError, match="failed in before_request") as caught:
         PluginChain.build((Broken(),)).before_request(context())
     assert caught.value.plugin_id == "broken"
+
+
+class _AsyncOnlyPlugin(Plugin):
+    id = "async-only"
+
+    async def before_request_async(self, ctx: RequestContext) -> None:
+        ctx.headers.set("X-Async-Only", "1")
+
+
+def test_async_only_plugin_is_rejected_by_sync_chain() -> None:
+    chain = PluginChain.build([_AsyncOnlyPlugin()])
+    with pytest.raises(ConfigurationError, match="before_request_async"):
+        chain.before_request(context())
+
+
+async def test_async_only_plugin_runs_through_async_chain() -> None:
+    ctx = context()
+    await PluginChain.build([_AsyncOnlyPlugin()]).before_request_async(ctx)
+    assert ctx.headers.get("X-Async-Only") == "1"
 
 
 def test_typed_plugin_errors_propagate_unchanged() -> None:

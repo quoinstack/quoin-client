@@ -372,6 +372,37 @@ async def test_async_circuit_breaker_paths() -> None:
     assert breaker.state is CircuitState.CLOSED
 
 
+async def test_async_only_plugin_requires_async_executor() -> None:
+    class AsyncOnlyHeader(Plugin):
+        id = "async-only-header"
+
+        async def before_request_async(self, ctx: RequestContext) -> None:
+            ctx.headers.set("X-Async-Only", "1")
+
+    async_transport = AsyncFakeTransport([make_response(200, {"id": "a"})])
+    async_executor = AsyncExecutor(
+        async_transport,
+        registry=build_registry(),
+        base_url=BASE,
+        chain=PluginChain.build([AsyncOnlyHeader()]),
+        retry=RetryPolicy(max_attempts=1),
+    )
+    await async_executor.execute("items.get", path_params={"item_id": "a"})
+    assert async_transport.requests[0].headers["X-Async-Only"] == "1"
+
+    sync_transport = FakeTransport([make_response(200, {"id": "a"})])
+    sync_executor = SyncExecutor(
+        sync_transport,
+        registry=build_registry(),
+        base_url=BASE,
+        chain=PluginChain.build([AsyncOnlyHeader()]),
+        retry=RetryPolicy(max_attempts=1),
+    )
+    with pytest.raises(ConfigurationError, match="before_request_async"):
+        sync_executor.execute("items.get", path_params={"item_id": "a"})
+    assert sync_transport.requests == []
+
+
 async def test_async_executor_uses_url_guard_async_resolver_and_cache() -> None:
     clock = FakeClock()
     calls: list[str] = []

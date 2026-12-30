@@ -322,10 +322,21 @@ def test_env_proxy_and_ssl_triggers_do_not_alter_transport(
                 timeout=Timeout(),
             )
         )
+        assert transport._client._trust_env is False
+        assert transport._client._mounts == {}
     finally:
         transport.close()
     assert response.status_code == 200
     assert called == ["api.example"]
+
+    # Without a MockTransport, trust_env=True would read SSL_CERT_FILE here
+    # and raise FileNotFoundError (and would install proxy mounts).
+    real_transport = HttpxSyncTransport()
+    try:
+        assert real_transport._client._trust_env is False
+        assert real_transport._client._mounts == {}
+    finally:
+        real_transport.close()
 
 
 def test_httpx_sync_transport_bounds_response_size() -> None:
@@ -414,10 +425,19 @@ async def test_env_proxy_does_not_alter_async_transport(
     transport = HttpxAsyncTransport(httpx_async_transport=httpx.MockTransport(handler))
     try:
         response = await transport.send(_prepared())
+        assert transport._client._trust_env is False
+        assert transport._client._mounts == {}
     finally:
         await transport.aclose()
     assert response.status_code == 200
     assert called == ["api.example"]
+
+    real_async = HttpxAsyncTransport()
+    try:
+        assert real_async._client._trust_env is False
+        assert real_async._client._mounts == {}
+    finally:
+        await real_async.aclose()
 
 
 async def test_httpx_async_transport_never_replays_cookies() -> None:

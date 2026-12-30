@@ -555,8 +555,22 @@ class PluginChain:
 
     def before_request(self, ctx: RequestContext) -> None:
         """Run request hooks; SECURITY plugins run last on the final URL."""
-        for plugin in self._request_order():
+        ordered = self._request_order()
+        for plugin in ordered:
+            self._reject_async_only(plugin)
+        for plugin in ordered:
             self._invoke(plugin, "before_request", ctx)
+
+    @staticmethod
+    def _reject_async_only(plugin: Plugin) -> None:
+        if (
+            type(plugin).before_request is Plugin.before_request
+            and type(plugin).before_request_async is not Plugin.before_request_async
+        ):
+            raise ConfigurationError(
+                f"plugin {plugin.id!r} implements only before_request_async;"
+                " use AsyncExecutor or implement before_request"
+            )
 
     async def before_request_async(self, ctx: RequestContext) -> None:
         """Run async-capable request hooks in the same order as sync."""
