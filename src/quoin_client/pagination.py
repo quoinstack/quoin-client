@@ -17,7 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from .errors import DEFAULT_ERROR_MAPPER, ClientError, ErrorMapper
+from .errors import DEFAULT_ERROR_MAPPER, ClientError, ErrorMapper, _header
 from .transport import RawResponse
 
 __all__ = [
@@ -596,11 +596,3 @@ def _total_count(
         if header_total is not None and header_total >= 0:
             return header_total
     return body_total
-
-
-def _header(headers: Mapping[str, str], name: str) -> str | None:
-    wanted = name.lower()
-    for key, value in headers.items():
-        if key.lower() == wanted:
-            return value
-    return None

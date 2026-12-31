@@ -18,6 +18,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from .errors import ConfigurationError
+from .retry import SAFE_METHODS
 from .transport import MAX_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
@@ -38,9 +39,6 @@ __all__ = [
 
 #: Default API path majors this registry knows how to speak.
 API_VERSIONS: frozenset[str] = frozenset({"v1"})
-
-#: Methods that are safe to repeat without any extra contract.
-SAFE_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 _SUPPORTED_METHODS: frozenset[str] = frozenset(
     {"GET", "HEAD", "OPTIONS", "TRACE", "POST", "PUT", "PATCH", "DELETE"}

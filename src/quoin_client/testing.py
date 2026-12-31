@@ -111,7 +111,27 @@ def make_problem(
     )
 
 
-class FakeTransport:
+class _FakeTransportBase:
+    def __init__(self, responses: Iterable[RawResponse | BaseException] = ()) -> None:
+        self.requests: list[PreparedRequest] = []
+        self.closed = False
+        self._responses: deque[RawResponse | BaseException] = deque(responses)
+
+    def queue(self, *responses: RawResponse | BaseException) -> None:
+        """Append more scripted outcomes."""
+        self._responses.extend(responses)
+
+    def _take(self, request: PreparedRequest, *, name: str) -> RawResponse:
+        self.requests.append(request)
+        if not self._responses:
+            raise AssertionError(f"{name} has no scripted response left")
+        outcome = self._responses.popleft()
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+class FakeTransport(_FakeTransportBase):
     """Records requests and returns scripted responses in order.
 
     Items may be :class:`RawResponse` instances or exceptions; an exception is
@@ -119,60 +139,32 @@ class FakeTransport:
     is an assertion failure, not a silent empty response.
     """
 
-    def __init__(self, responses: Iterable[RawResponse | BaseException] = ()) -> None:
-        self.requests: list[PreparedRequest] = []
-        self.closed = False
-        self._responses: deque[RawResponse | BaseException] = deque(responses)
-
-    def queue(self, *responses: RawResponse | BaseException) -> None:
-        """Append more scripted outcomes."""
-        self._responses.extend(responses)
-
     def send(self, request: PreparedRequest) -> RawResponse:
-        self.requests.append(request)
-        if not self._responses:
-            raise AssertionError("FakeTransport has no scripted response left")
-        outcome = self._responses.popleft()
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
+        return self._take(request, name="FakeTransport")
 
     def close(self) -> None:
         self.closed = True
 
 
-class AsyncFakeTransport:
+class AsyncFakeTransport(_FakeTransportBase):
     """Awaitable variant of :class:`FakeTransport` for the async executor."""
 
-    def __init__(self, responses: Iterable[RawResponse | BaseException] = ()) -> None:
-        self.requests: list[PreparedRequest] = []
-        self.closed = False
-        self._responses: deque[RawResponse | BaseException] = deque(responses)
-
-    def queue(self, *responses: RawResponse | BaseException) -> None:
-        """Append more scripted outcomes."""
-        self._responses.extend(responses)
-
     async def send(self, request: PreparedRequest) -> RawResponse:
-        self.requests.append(request)
-        if not self._responses:
-            raise AssertionError("AsyncFakeTransport has no scripted response left")
-        outcome = self._responses.popleft()
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
+        return self._take(request, name="AsyncFakeTransport")
 
     async def aclose(self) -> None:
         self.closed = True
 
 
-class RecordedTransport:
-    """Wraps a sync transport and records every request and response."""
-
-    def __init__(self, inner: SyncTransport) -> None:
+class _RecordedTransportBase[T]:
+    def __init__(self, inner: T) -> None:
         self._inner = inner
         self.requests: list[PreparedRequest] = []
         self.responses: list[RawResponse] = []
+
+
+class RecordedTransport(_RecordedTransportBase[SyncTransport]):
+    """Wraps a sync transport and records every request and response."""
 
     def send(self, request: PreparedRequest) -> RawResponse:
         self.requests.append(request)
@@ -184,13 +176,8 @@ class RecordedTransport:
         self._inner.close()
 
 
-class AsyncRecordedTransport:
+class AsyncRecordedTransport(_RecordedTransportBase[AsyncTransport]):
     """Wraps an async transport and records every request and response."""
-
-    def __init__(self, inner: AsyncTransport) -> None:
-        self._inner = inner
-        self.requests: list[PreparedRequest] = []
-        self.responses: list[RawResponse] = []
 
     async def send(self, request: PreparedRequest) -> RawResponse:
         self.requests.append(request)
@@ -221,33 +208,32 @@ class FakeClock:
         return self._now
 
 
-class FakeSleeper:
-    """Sync recording sleeper; optionally advances a :class:`FakeClock`."""
-
+class _SleeperBase:
     def __init__(self, clock: FakeClock | None = None) -> None:
         self.sleeps: list[float] = []
         self._clock = clock
+
+    def _record(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self._clock is not None:
+            self._clock.advance(seconds)
+
+
+class FakeSleeper(_SleeperBase):
+    """Sync recording sleeper; optionally advances a :class:`FakeClock`."""
 
     def __call__(self, seconds: float) -> None:
         self.sleep(seconds)
 
     def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        if self._clock is not None:
-            self._clock.advance(seconds)
+        self._record(seconds)
 
 
-class AsyncFakeSleeper:
+class AsyncFakeSleeper(_SleeperBase):
     """Async recording sleeper; optionally advances a :class:`FakeClock`."""
-
-    def __init__(self, clock: FakeClock | None = None) -> None:
-        self.sleeps: list[float] = []
-        self._clock = clock
 
     async def __call__(self, seconds: float) -> None:
         await self.sleep(seconds)
 
     async def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        if self._clock is not None:
-            self._clock.advance(seconds)
+        self._record(seconds)

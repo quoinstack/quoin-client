@@ -35,6 +35,7 @@ from .errors import (
     ConfigurationError,
     ErrorMapper,
     TransportError,
+    _header,
     redact_error,
 )
 from .plugins.base import (
@@ -200,14 +201,6 @@ def _adapter(model: Any) -> TypeAdapter[Any]:
 
 def _model_name(model: Any) -> str:
     return model.__name__ if isinstance(model, type) else str(model)
-
-
-def _header(headers: Mapping[str, str], name: str) -> str | None:
-    wanted = name.lower()
-    for key, value in headers.items():
-        if key.lower() == wanted:
-            return value
-    return None
 
 
 class _ExecutorCore:
@@ -625,6 +618,67 @@ class _ExecutorCore:
     def _redacted_issues(self, issues: Iterable[PluginIssue]) -> tuple[PluginIssue, ...]:
         return tuple(self._redact_issue(issue) for issue in issues)
 
+    def _succeed(
+        self,
+        ctx: RequestContext,
+        operation: Operation,
+        response: RawResponse,
+        data: ResultData,
+        replayed: bool,
+        attempts: int,
+        elapsed: float,
+    ) -> OperationResult:
+        try:
+            return self._succeed_response(
+                ctx, operation, response, data, replayed, attempts, elapsed
+            )
+        except ClientError as response_error:
+            self._fail(ctx, response_error, attempts=attempts, duration_ms=elapsed * 1000)
+        except Exception as exc:
+            self._fail(
+                ctx,
+                self._mapper.family.plugin(
+                    f"response handling failed: {type(exc).__name__}: {exc}"
+                ),
+                attempts=attempts,
+                duration_ms=elapsed * 1000,
+            )
+
+    def _succeed_response(
+        self,
+        ctx: RequestContext,
+        operation: Operation,
+        response: RawResponse,
+        data: ResultData,
+        replayed: bool,
+        attempts: int,
+        elapsed: float,
+    ) -> OperationResult:
+        request_id = response.request_id or _header(response.headers, "x-request-id")
+        response_ctx = ResponseContext(
+            operation=ctx.operation,
+            status=response.status_code,
+            headers=response.headers,
+            request_id=request_id,
+            attempts=attempts,
+            duration_ms=elapsed * 1000,
+            data=data,
+            issues=list(self._redacted_issues(ctx.plugin_issues)),
+            _defer_success=True,
+        )
+        self._chain.after_response(response_ctx)
+        self._chain.after_success(response_ctx)
+        return OperationResult(
+            operation_id=operation.id,
+            status=response.status_code,
+            data=data,
+            headers=dict(response.headers),
+            request_id=request_id,
+            attempts=attempts,
+            replayed=replayed,
+            plugin_issues=self._redacted_issues(response_ctx.plugin_issues),
+        )
+
 
 class SyncExecutor(_ExecutorCore):
     """Blocking executor over a :class:`SyncTransport`."""
@@ -753,67 +807,6 @@ class SyncExecutor(_ExecutorCore):
             if probe and self._breaker is not None:
                 self._breaker.release_probe()
 
-    def _succeed(
-        self,
-        ctx: RequestContext,
-        operation: Operation,
-        response: RawResponse,
-        data: ResultData,
-        replayed: bool,
-        attempts: int,
-        elapsed: float,
-    ) -> OperationResult:
-        try:
-            return self._succeed_response(
-                ctx, operation, response, data, replayed, attempts, elapsed
-            )
-        except ClientError as response_error:
-            self._fail(ctx, response_error, attempts=attempts, duration_ms=elapsed * 1000)
-        except Exception as exc:
-            self._fail(
-                ctx,
-                self._mapper.family.plugin(
-                    f"response handling failed: {type(exc).__name__}: {exc}"
-                ),
-                attempts=attempts,
-                duration_ms=elapsed * 1000,
-            )
-
-    def _succeed_response(
-        self,
-        ctx: RequestContext,
-        operation: Operation,
-        response: RawResponse,
-        data: ResultData,
-        replayed: bool,
-        attempts: int,
-        elapsed: float,
-    ) -> OperationResult:
-        request_id = response.request_id or _header(response.headers, "x-request-id")
-        response_ctx = ResponseContext(
-            operation=ctx.operation,
-            status=response.status_code,
-            headers=response.headers,
-            request_id=request_id,
-            attempts=attempts,
-            duration_ms=elapsed * 1000,
-            data=data,
-            issues=list(self._redacted_issues(ctx.plugin_issues)),
-            _defer_success=True,
-        )
-        self._chain.after_response(response_ctx)
-        self._chain.after_success(response_ctx)
-        return OperationResult(
-            operation_id=operation.id,
-            status=response.status_code,
-            data=data,
-            headers=dict(response.headers),
-            request_id=request_id,
-            attempts=attempts,
-            replayed=replayed,
-            plugin_issues=self._redacted_issues(response_ctx.plugin_issues),
-        )
-
 
 class AsyncExecutor(_ExecutorCore):
     """Awaitable executor over an :class:`AsyncTransport`; mirrors SyncExecutor."""
@@ -941,64 +934,3 @@ class AsyncExecutor(_ExecutorCore):
         finally:
             if probe and self._breaker is not None:
                 self._breaker.release_probe()
-
-    def _succeed(
-        self,
-        ctx: RequestContext,
-        operation: Operation,
-        response: RawResponse,
-        data: ResultData,
-        replayed: bool,
-        attempts: int,
-        elapsed: float,
-    ) -> OperationResult:
-        try:
-            return self._succeed_response(
-                ctx, operation, response, data, replayed, attempts, elapsed
-            )
-        except ClientError as response_error:
-            self._fail(ctx, response_error, attempts=attempts, duration_ms=elapsed * 1000)
-        except Exception as exc:
-            self._fail(
-                ctx,
-                self._mapper.family.plugin(
-                    f"response handling failed: {type(exc).__name__}: {exc}"
-                ),
-                attempts=attempts,
-                duration_ms=elapsed * 1000,
-            )
-
-    def _succeed_response(
-        self,
-        ctx: RequestContext,
-        operation: Operation,
-        response: RawResponse,
-        data: ResultData,
-        replayed: bool,
-        attempts: int,
-        elapsed: float,
-    ) -> OperationResult:
-        request_id = response.request_id or _header(response.headers, "x-request-id")
-        response_ctx = ResponseContext(
-            operation=ctx.operation,
-            status=response.status_code,
-            headers=response.headers,
-            request_id=request_id,
-            attempts=attempts,
-            duration_ms=elapsed * 1000,
-            data=data,
-            issues=list(self._redacted_issues(ctx.plugin_issues)),
-            _defer_success=True,
-        )
-        self._chain.after_response(response_ctx)
-        self._chain.after_success(response_ctx)
-        return OperationResult(
-            operation_id=operation.id,
-            status=response.status_code,
-            data=data,
-            headers=dict(response.headers),
-            request_id=request_id,
-            attempts=attempts,
-            replayed=replayed,
-            plugin_issues=self._redacted_issues(response_ctx.plugin_issues),
-        )
