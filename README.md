@@ -40,7 +40,9 @@ lock and install the development environment with `uv sync --frozen` (see
   Redirects are permanently off, TLS verification is permanently on,
   `trust_env=False` (proxy/TLS environment variables are ignored), cookies are
   never replayed and response reads are bounded by `max_response_bytes`.
-  Reprs redact credential-bearing headers.
+  An optional `ca_bundle` path can supply an explicit PEM trust anchor while
+  verification stays on and environment variables remain ignored. Reprs redact
+  credential-bearing headers.
 - **Retry** (`quoin_client.retry`): `RetryPolicy` with safe-method and
   `retry_safe` rules (only `PUT`/`DELETE`; `POST`/`PATCH` are rejected in
   validation), transient statuses (`429`, `502`, `503`, `504`), bounded
@@ -180,9 +182,11 @@ mapper = ErrorMapper(base=MyClientError, hook=hook)
   `//...` prefixes and `.`/`..` dot segments; base URLs with `..` path segments
   are also rejected.
 - The httpx transports always verify TLS, never follow redirects and construct
-  clients with `trust_env=False`; there is no constructor switch for any of
-  them. Proxy/SSL environment variables cannot redirect them. Cookies are
-  cleared around every send.
+  clients with `trust_env=False`; there is no constructor switch to disable
+  verification, redirects, or environment isolation. An optional `ca_bundle`
+  path configures an explicit PEM trust anchor (verified context) without
+  reading proxy/SSL environment variables. Cookies are cleared around every
+  send.
 - Response bodies are read with `DEFAULT_MAX_RESPONSE_BYTES` (bounded by
   `MAX_RESPONSE_BYTES`) and exceeding the bound raises
   `ResponseTooLargeError`.

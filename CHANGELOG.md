@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-02
+
+### Added
+
+- `HttpxSyncTransport` and `HttpxAsyncTransport` accept an optional `ca_bundle`
+  path (`str` or `os.PathLike`) to configure an explicit PEM trust anchor with
+  `ssl.create_default_context(cafile=...)` (`CERT_REQUIRED`, hostname checking
+  enabled). TLS verification remains on, redirects remain off, `trust_env=False`
+  remains enforced, and proxy/SSL environment variables remain ignored. Missing,
+  non-file, or invalid bundle paths raise `ConfigurationError`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

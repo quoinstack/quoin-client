@@ -53,8 +53,10 @@ stays standalone and never imports a host or sibling repo.
 - Keep generated clients and app-specific operations/models/error taxonomies
   host-local. Shared code must not branch on an operation id or app name.
 - TLS verification is always on, redirects are always off and `trust_env=False`
-  in the httpx transports; do not add a switch for any of them. Cookies are
-  never replayed and proxy/SSL environment variables are ignored.
+  in the httpx transports; do not add a switch to disable verification,
+  redirects, or environment isolation. An optional explicit `ca_bundle` path
+  may configure a verified trust anchor, but proxy/SSL environment variables
+  remain ignored. Cookies are never replayed.
 - Response bodies are bounded by `max_response_bytes`; never read an unbounded
   body into memory.
 - Secrets/tokens never appear in a repr, exception message, note or log line.

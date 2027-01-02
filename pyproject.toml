@@ -1,6 +1,6 @@
 [project]
 name = "quoin-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "Shared Python client runtime for the Quoin ecosystem: transport, retry, operation execution, plugins, pagination, errors and testing helpers."
 readme = "README.md"
 requires-python = ">=3.14"

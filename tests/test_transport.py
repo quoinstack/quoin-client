@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
+from pathlib import Path
 
 import httpx
 import pytest
@@ -459,3 +461,239 @@ async def test_httpx_async_transport_never_replays_cookies() -> None:
     finally:
         await transport.aclose()
     assert seen == [None, None]
+
+
+TEST_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDETCCAfmgAwIBAgIUFQ+lIQvWRtyjoLMtR96GeUnLoQcwDQYJKoZIhvcNAQEL
+BQAwGDEWMBQGA1UEAwwNUXVvaW4gVGVzdCBDQTAeFw0yNzAxMDIxMDA1NDJaFw0z
+NjEyMzAxMDA1NDJaMBgxFjAUBgNVBAMMDVF1b2luIFRlc3QgQ0EwggEiMA0GCSqG
+SIb3DQEBAQUAA4IBDwAwggEKAoIBAQDo9O/y+eSnicvf7w9ZmPIkql13fDKZ8dG6
+faZwhRc1UmBPJaWp6LOdAG5H8RBMIPYp8rqQK7jiAqKKzuP/lmAqz4VnVAJVTLwX
+9IaSW3ovGgRsnLhjDBNkysyQbgXNozAhbqwqj6ELScODMgf5kRTUvX1KKz9fKM9X
+nQxEdX56Hf1JgNKwXj5X6NYtIhNW9iqfz+YKOooQvQd7YSf1X0vDvSfjGQDTjvR4
+T0wqvLIReiz6tECEeN5T7YYhXlOvQ9X24B6uXSOMrMjEpmxEz5hiTyr3uogq1UMi
+EI5HOzBZyESBiOugBMMSHkP7iz91rE35urbYv+KFa9IVrLAOZokvAgMBAAGjUzBR
+MB0GA1UdDgQWBBQUqV1fWHB0l7M4M8cik/Gf0PYHSDAfBgNVHSMEGDAWgBQUqV1f
+WHB0l7M4M8cik/Gf0PYHSDAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA
+A4IBAQCZQZJVcjFXyJ8UUxEZURiVWKaG0tQVKkcxYsR6b4Y+7iPqjxXXOw1cMJcJ
+u/TB/4R0eP2N9ZkJGTtd+i0R0agsQJ/GlgUYf5DZxGnYYxSqSF4nII6oyxcPhAAG
+tvnTjsAtXfy2CD/TYnM185Gv+UgifocJirJoReQsvnK7UdBii3YgANINDhbhVoxF
+kG/O+H73al0hHchERobVupH95hp10fHdzFJvNPHBb5MmirOF8HeVQTWm9+x+AoK1
+hke+V151nC2jixCOkYp+DAMlQX90zHnbS9pyHqyKpmenaTSMtt8dK3cB0qNbcFYM
+TgJ4oVGd9YnuHYFKDil9rshHdSDk
+-----END CERTIFICATE-----
+"""
+
+
+def _write_ca_bundle(tmp_path: Path) -> Path:
+    path = tmp_path / "ca-bundle.pem"
+    path.write_text(TEST_CA_PEM, encoding="utf-8")
+    return path
+
+
+def _assert_verifying_context(verify: object) -> ssl.SSLContext:
+    assert isinstance(verify, ssl.SSLContext)
+    assert verify.verify_mode == ssl.CERT_REQUIRED
+    assert verify.check_hostname is True
+    return verify
+
+
+def test_httpx_sync_transport_accepts_explicit_ca_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = _write_ca_bundle(tmp_path)
+    captured: dict[str, object] = {}
+    real_client = httpx.Client
+
+    def fake_client(**kwargs: object) -> httpx.Client:
+        captured.update(kwargs)
+        return real_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    transport = HttpxSyncTransport(ca_bundle=bundle)
+    try:
+        context = _assert_verifying_context(captured["verify"])
+        assert captured["trust_env"] is False
+        assert captured["follow_redirects"] is False
+        assert context.get_ca_certs()
+    finally:
+        transport.close()
+
+
+async def test_httpx_async_transport_accepts_explicit_ca_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = _write_ca_bundle(tmp_path)
+    captured: dict[str, object] = {}
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(**kwargs: object) -> httpx.AsyncClient:
+        captured.update(kwargs)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+    transport = HttpxAsyncTransport(ca_bundle=str(bundle))
+    try:
+        context = _assert_verifying_context(captured["verify"])
+        assert captured["trust_env"] is False
+        assert captured["follow_redirects"] is False
+        assert context.get_ca_certs()
+    finally:
+        await transport.aclose()
+
+
+def test_httpx_transports_accept_pathlike_ca_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = _write_ca_bundle(tmp_path)
+    sync_kwargs: dict[str, object] = {}
+    async_kwargs: dict[str, object] = {}
+    real_client = httpx.Client
+    real_async_client = httpx.AsyncClient
+
+    def fake_client(**kwargs: object) -> httpx.Client:
+        sync_kwargs.update(kwargs)
+        return real_client(**kwargs)  # type: ignore[arg-type]
+
+    def fake_async_client(**kwargs: object) -> httpx.AsyncClient:
+        async_kwargs.update(kwargs)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+
+    sync_transport = HttpxSyncTransport(ca_bundle=Path(bundle))
+    try:
+        _assert_verifying_context(sync_kwargs["verify"])
+    finally:
+        sync_transport.close()
+
+    async def run() -> None:
+        transport = HttpxAsyncTransport(ca_bundle=Path(bundle))
+        try:
+            _assert_verifying_context(async_kwargs["verify"])
+        finally:
+            await transport.aclose()
+
+    asyncio.run(run())
+
+
+def test_httpx_transports_reject_missing_ca_bundle(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.pem"
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxSyncTransport(ca_bundle=missing)
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxAsyncTransport(ca_bundle=missing)
+
+
+def test_httpx_transports_reject_non_file_ca_bundle(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxSyncTransport(ca_bundle=tmp_path)
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxAsyncTransport(ca_bundle=tmp_path)
+
+
+def test_httpx_transports_reject_invalid_ca_bundle(tmp_path: Path) -> None:
+    invalid = tmp_path / "bad.pem"
+    invalid.write_text("not a pem", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxSyncTransport(ca_bundle=invalid)
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxAsyncTransport(ca_bundle=invalid)
+
+
+def test_httpx_transports_reject_empty_ca_bundle_path() -> None:
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxSyncTransport(ca_bundle="")
+    with pytest.raises(ConfigurationError, match="ca_bundle"):
+        HttpxAsyncTransport(ca_bundle="")
+
+
+def test_httpx_sync_transport_ca_bundle_ignores_ssl_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", "/does/not/exist.pem")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/does/not/exist.pem")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    called: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.host)
+        return httpx.Response(200, content=b"{}")
+
+    transport = HttpxSyncTransport(
+        ca_bundle=_write_ca_bundle(tmp_path),
+        httpx_transport=httpx.MockTransport(handler),
+    )
+    try:
+        response = transport.send(_prepared())
+        assert transport._client._trust_env is False
+        assert isinstance(transport._client._transport, httpx.MockTransport)
+    finally:
+        transport.close()
+    assert response.status_code == 200
+    assert called == ["api.example"]
+
+
+async def test_httpx_async_transport_ca_bundle_ignores_ssl_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", "/does/not/exist.pem")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/does/not/exist.pem")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    called: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request.url.host)
+        return httpx.Response(200, content=b"{}")
+
+    transport = HttpxAsyncTransport(
+        ca_bundle=_write_ca_bundle(tmp_path),
+        httpx_async_transport=httpx.MockTransport(handler),
+    )
+    try:
+        response = await transport.send(_prepared())
+        assert transport._client._trust_env is False
+        assert isinstance(transport._client._transport, httpx.MockTransport)
+    finally:
+        await transport.aclose()
+    assert response.status_code == 200
+    assert called == ["api.example"]
+
+
+def test_httpx_sync_transport_default_verify_remains_bool_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    real_client = httpx.Client
+
+    def fake_client(**kwargs: object) -> httpx.Client:
+        captured.update(kwargs)
+        return real_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    transport = HttpxSyncTransport()
+    try:
+        assert captured["verify"] is True
+        assert captured["trust_env"] is False
+    finally:
+        transport.close()
+
+
+async def test_httpx_async_transport_default_verify_remains_bool_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(**kwargs: object) -> httpx.AsyncClient:
+        captured.update(kwargs)
+        return real_async_client(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+    transport = HttpxAsyncTransport()
+    try:
+        assert captured["verify"] is True
+        assert captured["trust_env"] is False
+    finally:
+        await transport.aclose()

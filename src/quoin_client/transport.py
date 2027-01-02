@@ -3,7 +3,7 @@
 The transport layer knows nothing about operations, retries or plugins: it
 sends a prepared request and returns a raw response. TLS verification is
 permanently on and redirects are permanently off in the httpx implementations;
-there is deliberately no constructor argument that can change either. Response
+there is deliberately no constructor argument that can disable either. Response
 bodies are read with a bounded byte limit so a hostile or broken peer cannot
 exhaust memory. ``PreparedRequest`` and ``RawResponse`` redact
 credential-bearing headers in their reprs.
@@ -12,7 +12,9 @@ credential-bearing headers in their reprs.
 from __future__ import annotations
 
 import math
+import os
 import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
@@ -113,6 +115,23 @@ def _validate_max_response_bytes(value: int) -> int:
     return value
 
 
+def _validate_ca_bundle(ca_bundle: str | os.PathLike[str]) -> ssl.SSLContext:
+    if not isinstance(ca_bundle, (str, os.PathLike)):
+        raise ConfigurationError("ca_bundle must be a path string or os.PathLike")
+    path = os.fspath(ca_bundle)
+    if not path:
+        raise ConfigurationError("ca_bundle path must not be empty")
+    if not os.path.isfile(path):
+        raise ConfigurationError(f"ca_bundle path does not exist or is not a file: {path!r}")
+    try:
+        context = ssl.create_default_context(cafile=path)
+    except (OSError, ssl.SSLError) as exc:
+        raise ConfigurationError(f"ca_bundle could not be loaded: {path!r}") from exc
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    return context
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedRequest:
     """A fully rendered request, ready for a transport to send."""
@@ -174,6 +193,10 @@ class HttpxSyncTransport:
 
     Connection pooling is enabled; redirects are never followed and TLS
     verification is always on. Cookies are never retained or replayed.
+
+    ``trust_env`` is always ``False`` so proxy/TLS environment variables are
+    ignored. Pass ``ca_bundle`` to trust an explicit PEM CA bundle while keeping
+    verification enabled; environment variables are still ignored.
     """
 
     def __init__(
@@ -183,12 +206,16 @@ class HttpxSyncTransport:
         max_keepalive_connections: int = DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
         keepalive_expiry: float = DEFAULT_KEEPALIVE_EXPIRY,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        ca_bundle: str | os.PathLike[str] | None = None,
         httpx_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._max_response_bytes = _validate_max_response_bytes(max_response_bytes)
+        verify: bool | ssl.SSLContext = True
+        if ca_bundle is not None:
+            verify = _validate_ca_bundle(ca_bundle)
         self._client = httpx.Client(
             follow_redirects=False,
-            verify=True,
+            verify=verify,
             trust_env=False,
             limits=httpx.Limits(
                 max_connections=max_connections,
@@ -228,6 +255,10 @@ class HttpxAsyncTransport:
 
     Connection pooling is enabled; redirects are never followed and TLS
     verification is always on. Cookies are never retained or replayed.
+
+    ``trust_env`` is always ``False`` so proxy/TLS environment variables are
+    ignored. Pass ``ca_bundle`` to trust an explicit PEM CA bundle while keeping
+    verification enabled; environment variables are still ignored.
     """
 
     def __init__(
@@ -237,12 +268,16 @@ class HttpxAsyncTransport:
         max_keepalive_connections: int = DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
         keepalive_expiry: float = DEFAULT_KEEPALIVE_EXPIRY,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        ca_bundle: str | os.PathLike[str] | None = None,
         httpx_async_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._max_response_bytes = _validate_max_response_bytes(max_response_bytes)
+        verify: bool | ssl.SSLContext = True
+        if ca_bundle is not None:
+            verify = _validate_ca_bundle(ca_bundle)
         self._client = httpx.AsyncClient(
             follow_redirects=False,
-            verify=True,
+            verify=verify,
             trust_env=False,
             limits=httpx.Limits(
                 max_connections=max_connections,
